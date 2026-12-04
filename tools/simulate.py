@@ -95,6 +95,16 @@ def events(script, names, choices, shown, gp50=False):
             if len(w) != 2 or not re.fullmatch(r"[0-9]{1,3}", w[1]) or int(w[1]) > 255:
                 bad("expression N (0..255)")
             out.append((t, f"expression {int(w[1])}"))
+        elif gp50 and w and w[0] in ("battery", "charging", "bluetooth"):
+            states = {
+                "battery": ("unknown", "0", "1", "2", "3", "4"),
+                "charging": ("unknown", "off", "on"),
+                "bluetooth": ("off", "unpaired", "paired"),
+            }[w[0]]
+            if len(w) != 2 or w[1] not in states:
+                bad(f"{w[0]} {' | '.join(states)}")
+            offset = -1 if states[0] == "unknown" else 0
+            out.append((t, f"{w[0]} {states.index(w[1]) + offset}"))
         elif w[:1] == ["knob"] and len(w) == 2 and w[1].isdigit(): out.append((t, f"knob {int(w[1])}"))
         elif w[:1] == ["set"] and len(w) == 3:
             k, v = line[2].upper(), line[3]
@@ -169,7 +179,7 @@ def main():
     if a.live:
         if not a.gp50:
             ap.error("--live requires --gp50")
-        if any((a.inp, a.out, a.script, a.seconds, a.shots, a.tone, a.store, a.files, a.knob != 255)):
+        if any((a.inp, a.out, a.script, a.seconds, a.shots, a.tone, a.files, a.knob != 255)):
             ap.error("--live takes input from the window and JACK. Use offline options without --live.")
         with tempfile.TemporaryDirectory(prefix="opengp5-live-") as d:
             d = pathlib.Path(d)
@@ -185,7 +195,8 @@ def main():
                 raw.write_bytes(samples.tobytes())
                 demo_args = [str(raw), str(rate)]
             lib, exe = build(fw, m, d, a.check, a.gp50, a.live, a.host_dsp)
-            return subprocess.call([str(exe), str(lib), m["name"], *demo_args])
+            store_args = ["--store", str(pathlib.Path(a.store).resolve())] if a.store else []
+            return subprocess.call([str(exe), str(lib), m["name"], *store_args, *demo_args])
     rate = m["audio"]["sample_rate"]
     names, choices, shown = param_names(fw)
     script = pathlib.Path(a.script).read_text() if a.script else ""
