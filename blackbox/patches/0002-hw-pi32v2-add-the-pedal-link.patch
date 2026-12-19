@@ -1,0 +1,161 @@
+From 8aec6cb601a82f223d1f305ad404af46252b53c1 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 08:38:05 +0100
+Subject: [PATCH 2/7] hw/pi32v2: add the pedal link
+
+---
+ hw/pi32v2/pedal-link.c | 113 +++++++++++++++++++++++++++++++++++++++++
+ hw/pi32v2/pedal-link.h |  21 ++++++++
+ 2 files changed, 134 insertions(+)
+ create mode 100644 hw/pi32v2/pedal-link.c
+ create mode 100644 hw/pi32v2/pedal-link.h
+
+diff --git a/hw/pi32v2/pedal-link.c b/hw/pi32v2/pedal-link.c
+new file mode 100644
+index 0000000000..2e81540407
+--- /dev/null
++++ b/hw/pi32v2/pedal-link.c
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Messages are {u32 type, u32 bytes, payload} in host order on a Unix socket
++ * the host listens on. Host to device: 'A' input block, 'C' {id, value},
++ * 'S' screen, 'M' {addr, len} guest memory. Device to host: 'A' {u64
++ * instructions, u32 late, output block}, 'S' pixels, 'M' bytes. The device
++ * answers at block boundaries only, so a run is the same on every replay. */
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/sockets.h"
++#include "qapi/error.h"
++#include "exec/icount.h"
++#include "system/address-spaces.h"
++#include "system/memory.h"
++#include "pedal-link.h"
++
++struct PedalLink {
++    int fd;
++    unsigned n_in, n_out;
++    PedalLinkControl *control;
++    void *opaque;
++    const void *pixels;
++    size_t pixel_bytes;
++};
++
++static void link_io(PedalLink *l, void *buf, size_t n, bool out)
++{
++    for (size_t done = 0; done < n;) {
++        ssize_t r = out ? write(l->fd, (uint8_t *)buf + done, n - done)
++                        : read(l->fd, (uint8_t *)buf + done, n - done);
++
++        if (r <= 0 && !(r < 0 && errno == EINTR)) {
++            exit(0); /* the host went away */
++        }
++        done += r > 0 ? r : 0;
++    }
++}
++
++static void link_send(PedalLink *l, uint32_t type, const void *a, size_t na,
++                      const void *b, size_t nb)
++{
++    uint32_t h[2] = { type, na + nb };
++
++    link_io(l, h, sizeof h, true);
++    link_io(l, (void *)a, na, true);
++    link_io(l, (void *)b, nb, true);
++}
++
++PedalLink *pedal_link_new(const char *path, unsigned n_in, unsigned n_out,
++                          PedalLinkControl *control, void *opaque)
++{
++    PedalLink *l = g_new0(PedalLink, 1);
++
++    l->fd = path ? unix_connect(path, &error_fatal) : -1;
++    l->n_in = n_in;
++    l->n_out = n_out;
++    l->control = control;
++    l->opaque = opaque;
++    return l;
++}
++
++void pedal_link_screen(PedalLink *l, const void *pixels, size_t bytes)
++{
++    l->pixels = pixels;
++    l->pixel_bytes = bytes;
++}
++
++void pedal_link_exchange(PedalLink *l, const int32_t *out, int32_t *in,
++                         unsigned frames, uint32_t late)
++{
++    size_t want = (size_t)frames * l->n_in * 4;
++    uint32_t h[2];
++
++    if (l->fd < 0) {
++        memset(in, 0, want);
++        return;
++    }
++    for (;;) {
++        link_io(l, h, sizeof h, false);
++        if (h[0] == 'A') {
++            uint8_t head[12];
++
++            if (h[1] != want) {
++                error_report("pedal link: input block of %u bytes, want %zu", h[1], want);
++                exit(1);
++            }
++            link_io(l, in, want, false);
++            uint64_t insns = icount_enabled() ? icount_get_raw() : 0;
++
++            memcpy(head, &insns, 8);
++            memcpy(head + 8, &late, 4);
++            link_send(l, 'A', head, sizeof head, out, (size_t)frames * l->n_out * 4);
++            return;
++        } else if (h[0] == 'C' && h[1] == 8) {
++            int32_t c[2];
++
++            link_io(l, c, sizeof c, false);
++            l->control(l->opaque, c[0], c[1]);
++        } else if (h[0] == 'S' && !h[1]) {
++            link_send(l, 'S', l->pixels, l->pixel_bytes, NULL, 0);
++        } else if (h[0] == 'M' && h[1] == 8) {
++            uint32_t m[2];
++            g_autofree uint8_t *buf = NULL;
++
++            link_io(l, m, sizeof m, false);
++            buf = g_malloc0(m[1]);
++            address_space_read(&address_space_memory, m[0], MEMTXATTRS_UNSPECIFIED, buf, m[1]);
++            link_send(l, 'M', buf, m[1], NULL, 0);
++        } else {
++            error_report("pedal link: bad message %u of %u bytes", h[0], h[1]);
++            exit(1);
++        }
++    }
++}
+diff --git a/hw/pi32v2/pedal-link.h b/hw/pi32v2/pedal-link.h
+new file mode 100644
+index 0000000000..16ce8fadc3
+--- /dev/null
++++ b/hw/pi32v2/pedal-link.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Device side of the pedal link: a machine's codec model exchanges audio blocks
++ * with the platform host in lock-step, the host reads the screen and guest
++ * memory and sets controls. Host side: platform/host/qemu_pedal.c. */
++#ifndef HW_PEDAL_LINK_H
++#define HW_PEDAL_LINK_H
++
++typedef struct PedalLink PedalLink;
++typedef void PedalLinkControl(void *opaque, unsigned id, int32_t value);
++
++/* path NULL: no host; exchange() then gives silence and returns at once */
++PedalLink *pedal_link_new(const char *path, unsigned n_in, unsigned n_out,
++                          PedalLinkControl *control, void *opaque);
++/* the panel as the host should see it, kept current by the machine */
++void pedal_link_screen(PedalLink *l, const void *pixels, size_t bytes);
++/* one block: out = what the guest played, in = what it records next; Q31,
++ * interleaved. Blocks until the host sends the input. */
++void pedal_link_exchange(PedalLink *l, const int32_t *out, int32_t *in,
++                         unsigned frames, uint32_t late);
++
++#endif
+-- 
+2.53.0
+

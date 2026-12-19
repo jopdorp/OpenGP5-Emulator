@@ -1,0 +1,126 @@
+From 22acc8a746f639263eb154667692ea6d4c86ac90 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 14:38:11 +0100
+Subject: [PATCH 12/12] hw/pi32v2: count a late host block once, play silence
+ for an odd LEN, skip access logging when it is off
+
+---
+ hw/pi32v2/blackbox.c | 36 ++++++++++++++++++++++++------------
+ 1 file changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/hw/pi32v2/blackbox.c b/hw/pi32v2/blackbox.c
+index 2c15090917..a8515b5eac 100644
+--- a/hw/pi32v2/blackbox.c
++++ b/hw/pi32v2/blackbox.c
+@@ -87,6 +87,7 @@ struct BlackBox {
+     unsigned half, pos;
+     int32_t hout[FRAMES * 2], hin[FRAMES];
+     uint32_t late;
++    bool missed;                     /* a half the firmware never took since the last host block */
+     PedalLink *link;
+     /* SARADC, GPIO inputs */
+     uint16_t adc[16];
+@@ -263,19 +264,20 @@ static void os_tick(void *opaque)
+  * Each half is LEN words (L/R interleaved, LEN / 2 frames); the halves
+  * alternate. The codec clock runs from power-on, so the host gets a block
+  * every FRAMES frames whether or not the firmware plays. Halves shorter
+- * than a host block take their input from the previous block. */
++ * than a host block take their input from the previous block; a LEN that
++ * is odd or does not divide a host block plays silence. */
+ 
+ static unsigned codec_step(BlackBox *s)
+ {
+     unsigned len = lduw_le_p(&s->reg[0][0x2e20]);
+ 
+-    return (s->reg[0][0x2e01] & 8) && len >= 2 && FRAMES % (len / 2) == 0 ? len / 2 : FRAMES;
++    return (s->reg[0][0x2e01] & 8) && len >= 2 && !(len & 1) && FRAMES % (len / 2) == 0 ? len / 2 : 0;
+ }
+ 
+ static int64_t codec_deadline(BlackBox *s)
+ {
+     return s->codec_start +
+-           muldiv64((s->codec_frames + codec_step(s)) * TICKS_PER_FRAME, 1000, 24);
++           muldiv64((s->codec_frames + (codec_step(s) ?: FRAMES)) * TICKS_PER_FRAME, 1000, 24);
+ }
+ 
+ static void codec_restart(BlackBox *s)
+@@ -286,6 +288,13 @@ static void codec_restart(BlackBox *s)
+     timer_mod(s->codec, codec_deadline(s));
+ }
+ 
++static void codec_exchange(BlackBox *s)
++{
++    s->late += s->missed;
++    s->missed = false;
++    pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++}
++
+ static void codec_block(void *opaque)
+ {
+     BlackBox *s = opaque;
+@@ -294,21 +303,20 @@ static void codec_block(void *opaque)
+     uint8_t *con2 = &s->reg[0][0x2e08];
+     uint32_t words[FRAMES * 2];
+ 
+-    if (n == FRAMES && !(s->reg[0][0x2e01] & 8)) {
++    if (!n) {
++        n = FRAMES;
+         memset(s->hout, 0, sizeof s->hout);
+-        pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++        codec_exchange(s);
+     } else {
+         hwaddr tx = rd(s, 0, 0x2e10) + s->half * n * 8;
+         hwaddr rx = rd(s, 0, 0x2e14) + s->half * n * 8;
+-        bool missed = false;
+ 
+         for (int ch = 0; ch < 4; ch++) {
+             if (con1 >> (4 * ch) & 1) {
+-                missed |= *con2 & (0x10 << ch);     /* the last half was never taken */
++                s->missed |= *con2 & (0x10 << ch);  /* the last half was never taken */
+                 *con2 |= 0x10 << ch;
+             }
+         }
+-        s->late += missed;
+         if (s->pos + n > FRAMES) {                  /* LEN changed while running */
+             s->pos = 0;
+         }
+@@ -318,7 +326,7 @@ static void codec_block(void *opaque)
+             s->hout[s->pos * 2 + i] = (int32_t)(le32_to_cpu(words[i]) << 8); /* 24-bit right-justified */
+         }
+         if (n == FRAMES) {
+-            pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++            codec_exchange(s);
+         }
+         for (int i = 0; i < n; i++) {
+             words[2 * i] = cpu_to_le32(((uint32_t)s->hin[s->pos + i] >> 8) & 0xffffff); /* guitar on RX left */
+@@ -329,7 +337,7 @@ static void codec_block(void *opaque)
+         if (s->pos == FRAMES) {
+             s->pos = 0;
+             if (n < FRAMES) {
+-                pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++                codec_exchange(s);
+             }
+         }
+         s->half ^= 1;
+@@ -685,12 +693,16 @@ static void bb_log(BlackBox *s, int b, hwaddr a, uint64_t v, bool write)
+ {
+     uint32_t pc = current_cpu ? cpu_env(current_cpu)->pc : 0;
+     int core = current_cpu ? current_cpu->cpu_index : 0;
+-    bool unknown = !known(b, a);
++    bool unknown;
+ 
++    if (!qemu_loglevel_mask(LOG_UNIMP) && !(write && s->trace)) {
++        return;
++    }
++    unknown = qemu_loglevel_mask(LOG_UNIMP) && !known(b, a);
+     if (unknown && !g_hash_table_add(s->logged, GUINT_TO_POINTER(((block_base[b] + a) * 2 + write) ^ pc << 7))) {
+         unknown = false;
+     }
+-    if ((unknown && qemu_loglevel_mask(LOG_UNIMP)) || (write && s->trace)) {
++    if (unknown || (write && s->trace)) {
+         qemu_log("blackbox%s: %d %08x %s 0x%" HWADDR_PRIx " = 0x%" PRIx64 " t=%.6f\n", unknown ? " unknown" : "",
+                  core, pc, write ? "w" : "r", block_base[b] + a, v, guest_s());
+     }
+-- 
+2.53.0
+

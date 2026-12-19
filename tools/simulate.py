@@ -24,7 +24,7 @@ folder elsewhere (it needs a firmware.json).
   --seconds S     how long (default: the input's length; 4 s for the tone)
   --shots DIR     where screens go (default build/sim/<firmware>/); the screen at the end is end.png
   --control ACTION  a script action at the start, e.g. --control "knob 128" (the volume knob; it starts at 255)
-  --store FILE    gp5, gp50: keep the firmware's saved settings in FILE between runs (default: start empty every time)
+  --store FILE    gp5, gp50, nanocore: keep the firmware's saved settings in FILE between runs (default: start empty every time)
   --files DIR     gp5, gp50: the firmware's files (gp5_file): every file in DIR, by its name
   --check         build with the address and undefined-behaviour checkers: a crash or a bad memory access stops
                   with the line it happened on (slower)
@@ -163,7 +163,58 @@ class OpenGP5:
         if w == ["storage", "changed"]: return "storage_changed"
 
 
-PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50")}
+class QemuPedal:
+    """blackbox: <firmware> is an update package (.fwsc), run on the pedal's QEMU machine
+    (blackbox/build.sh builds it); platform/host/qemu_pedal.c drives it with the pedal's description"""
+    takes = ()                                          # of --check, --store, --files
+
+    def __init__(self, name): self.name = name
+
+    def refuse(self, a):
+        if bad := [o for o in ("check", "store", "files") if getattr(a, o) and o not in self.takes]:
+            sys.exit(f"{self.name} has no --{', --'.join(bad)}")
+
+    def build(self, firmware, d, check, live):
+        sources, flags, libraries = front_end(live)
+        exe = d / "sim"
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", *flags, *sources, str(HOST / "qemu_pedal.c"),
+                        str(HOST / self.name / f"{self.name}.c"), *libraries, "-o", str(exe)], check=True)
+        return exe, self.image(firmware, d), pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
+
+    def image(self, firmware, d):
+        image = d / "flash.bin"
+        subprocess.run([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)], check=True)
+        return image
+
+    def args(self, a): return self.refuse(a) or os.environ.get("QEMU_PEDAL_ARGS", "").split()  # e.g. "-machine trace=on -D boot.log"
+
+    def script(self, w, line, bad):
+        """peek ADDR LEN: guest memory, printed"""
+        if w[:1] == ["peek"] and len(w) == 3: return f"peek {w[1]} {w[2]}"
+
+
+class NanoCore(QemuPedal):
+    """nanocore: <firmware> is an update package (.fmu), run on the nanocore QEMU machine (nanocore/build.sh builds
+    it); the SPI flash starts erased, or is FILE with --store FILE"""
+    takes = ("store",)
+
+    def image(self, firmware, d):
+        image, self.flash = d / "nanocore.elf", d / "flash.bin"
+        subprocess.run([sys.executable, "-I", str(ROOT / "nanocore/fmu.py"), firmware, str(image)], check=True)
+        return image
+
+    def args(self, a):
+        """NANOCORE_TRACE=FILE: the machine logs its bring-up there with guest time (every register write, the panel's
+        commands, the codec's registers, NOR commands, DMA tasks, register polls over 1 ms); NANOCORE_ABSENT=codec,...:
+        those parts never answer (codec flash spienc dma i2s lcd vblank gpai usb sid adcim ble)"""
+        self.refuse(a)
+        trace, missing = os.environ.get("NANOCORE_TRACE"), os.environ.get("NANOCORE_ABSENT")
+        return ["-machine", f"flash={pathlib.Path(a.store or self.flash).resolve()}"] + \
+            (["-machine", "trace=on", "-d", "unimp", "-D", str(pathlib.Path(trace).resolve())] if trace else []) + \
+            (["-machine", f"absent={missing}"] if missing else [])
+
+
+PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50"), "blackbox": QemuPedal("blackbox"), "nanocore": NanoCore("nanocore")}
 
 
 def main():

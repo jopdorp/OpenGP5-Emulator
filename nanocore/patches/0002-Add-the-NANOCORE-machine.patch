@@ -1,0 +1,1400 @@
+From c9a7691d32a5aed39df473ea6b537afa9476e181 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 10:01:04 +0100
+Subject: [PATCH 2/2] Add the NANOCORE machine
+
+---
+ hw/riscv/Kconfig     |    7 +
+ hw/riscv/meson.build |    1 +
+ hw/riscv/nanocore.c  | 1352 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1360 insertions(+)
+ create mode 100644 hw/riscv/nanocore.c
+
+diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
+index b19f87d..d5f6872 100644
+--- a/hw/riscv/Kconfig
++++ b/hw/riscv/Kconfig
+@@ -173,3 +173,10 @@ config RISCV_XIAOHUI
+ config CBQRI_EXAMPLE_SOC
+     bool
+     select RISCV_CBQRI
++
++config RISCV_NANOCORE
++    bool
++    default y
++    depends on RISCV32
++    select XT_CLIC
++    select THEAD_CLINT
+diff --git a/hw/riscv/meson.build b/hw/riscv/meson.build
+index e9379f1..cc3526b 100644
+--- a/hw/riscv/meson.build
++++ b/hw/riscv/meson.build
+@@ -12,6 +12,7 @@ riscv_ss.add(when: 'CONFIG_SPIKE', if_true: files('spike.c'))
+ riscv_ss.add(when: 'CONFIG_MICROCHIP_PFSOC', if_true: files('microchip_pfsoc.c'))
+ riscv_ss.add(when: 'CONFIG_ACPI', if_true: files('virt-acpi-build.c'))
+ riscv_ss.add(when: 'CONFIG_RISCV_SMARTL', if_true: files('smartl.c'))
++riscv_ss.add(when: 'CONFIG_RISCV_NANOCORE', if_true: files('nanocore.c', 'pedal-link.c'))
+ riscv_ss.add(when: 'CONFIG_RISCV_SMARTM', if_true: files('smartm.c'))
+ riscv_ss.add(when: 'CONFIG_RISCV_SMARTH', if_true: files('smarth.c'))
+ riscv_ss.add(when: 'CONFIG_RISCV_XIAOHUI', if_true: files('xiaohui.c'))
+diff --git a/hw/riscv/nanocore.c b/hw/riscv/nanocore.c
+new file mode 100644
+index 0000000..419b19b
+--- /dev/null
++++ b/hw/riscv/nanocore.c
+@@ -0,0 +1,1352 @@
++/*
++ * LIVTRA NanoCore guitar pedal: ArtInChip D13x SoC (Xuantie E907) running the vendor firmware as is.
++ * Register behaviour follows the ArtInChip luban-lite SDK drivers the firmware is built from.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "sysemu/reset.h"
++#include "qapi/error.h"
++#include "target/riscv/cpu.h"
++#include "hw/boards.h"
++#include "hw/loader.h"
++#include "hw/qdev-properties.h"
++#include "exec/address-spaces.h"
++#include "sysemu/sysemu.h"
++#include "sysemu/runstate.h"
++#include "elf.h"
++#include "hw/intc/xt_clic.h"
++#include "hw/intc/thead_clint.h"
++#include "qemu/timer.h"
++#include "qemu/bswap.h"
++#include "pedal-link.h"
++#include <math.h>
++
++#define TYPE_NANOCORE_MACHINE MACHINE_TYPE_NAME("nanocore")
++#define IO_BASE 0x10000000
++#define IO_SIZE 0x0a000000
++#define DMA     0x10000000
++#define USB_DEV 0x10200000
++/* trace=on: one line per event, guest milliseconds since power-on first */
++#define TRACE(s, fmt, ...) do { \
++        if ((s)->trace) { \
++            qemu_log_mask(LOG_UNIMP, "%10.3f " fmt, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6, ## __VA_ARGS__); \
++        } \
++    } while (0)
++
++#define QSPI0   0x10400000
++#define SPIENC  0x18100000
++#define UART0   0x18710000
++#define UART7   0x18717000
++#define GPIO    0x18700000
++#define LCD     0x18800000
++#define DE      0x18a00000
++#define SCREEN_W 320
++#define SCREEN_H 240
++#define I2S0    0x18600000
++#define WDT     0x19000000
++#define SID     0x19010000
++#define ADCIM   0x19250000
++#define GPAI    0x19251000
++#define I2C0    0x19220000
++#define I2C3    0x19223000
++#define FLASH_SIZE (2 * MiB)
++
++#define RATE    48000                   /* codec FLL ratio 8 from 24.576 MHz, MCLK 256 fs (the manual says 44.1 kHz, firmware 1.2 runs 48) */
++#define FRAMES  64      /* the firmware's audio block */
++#define STEP    8       /* the stock TX ring is two 8-frame tasks refilled per interrupt, so the I2S moves 8 frames a step */
++#define N_OUT   3
++
++enum { IRQ_DMA = 32, IRQ_DE = 59, IRQ_GPIO = 68, IRQ_UART5 = 81, IRQ_GPAI = 92 };
++enum { PORT_DRAM = 0, PORT_SPI0 = 10, PORT_I2S0 = 12, PORT_UART5 = 21 };
++enum { GPIO_B = 1, GPIO_E = 4 };
++/* pedal_link control ids, the order of platform/host/nanocore/nanocore.c */
++enum { CTL_MASTER_TURN, CTL_MASTER_PUSH, CTL_SELECTOR_TURN, CTL_SELECTOR_PUSH, CTL_POWER, CTL_BATTERY };
++
++typedef struct Nor {                    /* the SPI NOR on QSPI0, a W25Q16 to the SFUD table */
++    uint8_t mem[FLASH_SIZE];
++    int fd;
++    uint8_t cmd;
++    unsigned n;
++    uint32_t addr;
++    uint32_t start;
++    bool cs, wel;
++    bool absent;                        /* no chip: MISO floats high, so status reads busy */
++} Nor;
++
++typedef struct NanoState {
++    MachineState parent;
++    RISCVCPU *cpu;
++    uint64_t entry;
++    char *flash_path;
++    MemoryRegion io;
++    qemu_irq irq[128];
++    uint32_t *page[IO_SIZE >> 12];
++    uint8_t logged[IO_SIZE >> 4];       /* two bits a word: read and write seen */
++    Nor nor;
++    uint32_t qspi_tx, qspi_rx, qspi_dummy;  /* bytes the running transfer still sends / receives / clocks between */
++    bool qspi_data;                     /* the running read gave a byte that is not 0xff */
++    uint32_t dma_off[8];                /* bytes done of each channel's current task */
++    QEMUTimer *vblank;
++    uint8_t panel_cmd, panel_madctl;
++    uint16_t panel_win[4];              /* CASET x0 x1, RASET y0 y1 */
++    bool panel_on;
++    uint8_t dbi[64];                    /* the panel command's data bytes so far */
++    unsigned dbi_n;
++    uint16_t gram[240 * 320];           /* the ST7789's own memory, 240 columns by 320 rows */
++    uint32_t screen[SCREEN_W * SCREEN_H];   /* what the glass shows, landscape, 0xRRGGBB */
++    char *link_path;
++    PedalLink *link;
++    QEMUTimer *audio, *knobs, *gpai, *power_on;
++    uint64_t frames;
++    uint32_t late;                      /* blocks the TX DMA could not fill */
++    bool tx_short;
++    int32_t in[FRAMES], out[FRAMES * N_OUT];     /* the guitar for this block, Q31; what the outputs played */
++    int turns[2];                       /* encoder detents still to send: MASTER, SELECTOR */
++    uint32_t battery;                   /* GPAI channel 4, raw 12 bit */
++    bool trace;
++    uint8_t ble[64];                    /* the frame the SoC is sending to the BLE module */
++    unsigned ble_n;
++    bool ble_timeout;                   /* IIR reports a character timeout once */
++    char *absent;                       /* parts that do not answer, for the hang study: see absent() */
++    QEMUTimer *wdt;
++    bool wdt_key;                       /* the first half of the clear sequence came */
++    hwaddr poll_addr;                   /* trace: the register the firmware keeps reading */
++    uint32_t poll_pc, poll_v, poll_reads;
++    int64_t poll_since;
++    uint32_t gpio_in[8];                /* the level outside each pin; buttons pull up */
++    uint16_t codec[0x100];              /* NAU88L21 registers */
++    uint16_t codec_reg;
++    unsigned codec_n;
++    uint8_t i2c_rx[4][64];
++    unsigned i2c_rxn[4];
++    bool i2c_started[4];
++} NanoState;
++
++/* absent=codec,flash,...: that part never answers (no ACK, busy forever, no interrupt), to see what the firmware does */
++static bool absent(NanoState *s, const char *part)
++{
++    return s->absent && strstr(s->absent, part);
++}
++
++static uint32_t *reg(NanoState *s, hwaddr addr)
++{
++    uint32_t **p = &s->page[(addr - IO_BASE) >> 12];
++    if (!*p) {
++        *p = g_new0(uint32_t, 1024);
++    }
++    return &(*p)[(addr & 0xfff) >> 2];
++}
++
++static void unmodelled(NanoState *s, hwaddr addr, bool write, uint32_t v)
++{
++    hwaddr i = (addr - IO_BASE) >> 2;
++    uint8_t bit = 1 << ((i & 3) * 2 + write);
++    if (!(s->logged[i >> 2] & bit)) {
++        s->logged[i >> 2] |= bit;
++        TRACE(s, "unmodelled %s %08" HWADDR_PRIx " = %08x pc %08x\n", write ? "write" : "read ",
++                      addr, v, (unsigned)cpu_env(current_cpu)->pc);
++    }
++}
++
++/* ---- SPI NOR ---- */
++
++static void nor_persist(Nor *f, uint32_t off, uint32_t len)
++{
++    if (f->fd >= 0 && pwrite(f->fd, f->mem + off, len, off) != len) {
++        error_report("nanocore: cannot write the flash file");
++    }
++}
++
++static void nor_select(NanoState *s, bool cs)
++{
++    Nor *f = &s->nor;
++
++    if (!cs && f->cs && f->n >= 4) {
++        TRACE(s, "nor %02x %06x +%u%s\n", f->cmd, f->start, f->n - 4, f->wel ? "" : " (not write-enabled)");
++        if (f->cmd == 0x02 || f->cmd == 0x32) {
++            f->wel = false;
++        }
++    }
++    f->cs = cs;
++    f->n = 0;
++}
++
++static void nor_tx(NanoState *s, uint8_t b)
++{
++    Nor *f = &s->nor;
++    uint32_t a = f->addr & (FLASH_SIZE - 1), size = 0;
++
++    if (!f->cs) {
++        return;
++    }
++    if (f->n++ == 0) {
++        f->cmd = b;
++        f->addr = 0;
++        if (b == 0x06) {
++            f->wel = true;
++        } else if (b == 0x04) {
++            f->wel = false;
++        } else if ((b == 0xc7 || b == 0x60) && f->wel) {
++            memset(f->mem, 0xff, FLASH_SIZE);
++            nor_persist(f, 0, FLASH_SIZE);
++            f->wel = false;
++        }
++        return;
++    }
++    if (f->n <= 4) {
++        f->addr = f->addr << 8 | b;
++        if (f->n == 4) {
++            f->start = f->addr;
++            size = f->cmd == 0x20 ? 4 * KiB : f->cmd == 0x52 ? 32 * KiB : f->cmd == 0xd8 ? 64 * KiB : 0;
++            a = f->addr & (FLASH_SIZE - 1) & ~(size - 1);
++            if (size && f->wel) {
++                memset(f->mem + a, 0xff, size);
++                nor_persist(f, a, size);
++                f->wel = false;
++            }
++        }
++        return;
++    }
++    if ((f->cmd == 0x02 || f->cmd == 0x32) && f->wel) {    /* page program wraps inside its 256-byte page */
++        f->mem[a] &= b;
++        nor_persist(f, a, 1);
++        f->addr = (f->addr & ~0xffu) | ((f->addr + 1) & 0xff);
++    }
++}
++
++static uint8_t nor_rx(NanoState *s)
++{
++    Nor *f = &s->nor;
++    static const uint8_t jedec[] = { 0xef, 0x40, 0x15 };
++    uint8_t v = 0xff;
++
++    if (f->absent) {
++        return v;
++    }
++    switch (f->cmd) {
++    case 0x9f:
++        v = jedec[MIN(f->n - 1, 2)];
++        f->n++;
++        break;
++    case 0x05:
++        v = f->wel ? 2 : 0;
++        break;
++    case 0x35: case 0x15:
++        v = 0;
++        break;
++    case 0x03: case 0x0b: case 0x3b: case 0x6b: case 0xbb: case 0xeb:
++        v = f->mem[f->addr++ & (FLASH_SIZE - 1)];
++        f->n++;
++        break;
++    }
++    return v;
++}
++
++/* ---- QSPI0 (hal_qspi.c, qspi_hw_v1.0.h): CPU FIFO or DMA, software chip select ---- */
++
++static void qspi_dma(NanoState *s);
++
++/* SPI_ENC (hal_spienc.c) sits in QSPI0's data path. The eFuse key is blank here, so the cipher is the identity; what
++ * the driver needs from it is the ISR: done, and all-empty when every byte read was 0xff (it then fills 0xff itself). */
++static uint8_t qspi_rx_byte(NanoState *s)
++{
++    uint8_t b = nor_rx(s);
++
++    s->qspi_data |= b != 0xff;
++    if (!--s->qspi_rx) {
++        *reg(s, QSPI0 + 0x14) |= 1 << 12;       /* TDONE */
++        if ((*reg(s, SPIENC) & 1) && !absent(s, "spienc")) {
++            *reg(s, SPIENC + 0x08) |= 2 | (s->qspi_data ? 0 : 4);
++        }
++    }
++    return b;
++}
++
++/* the hardware's dummy bytes go out between the bytes sent and the bytes received */
++static void qspi_dummies(NanoState *s)
++{
++    for (; s->qspi_dummy; s->qspi_dummy--) {
++        nor_tx(s, 0);
++    }
++}
++
++static bool qspi_read(NanoState *s, hwaddr off, uint32_t *v)
++{
++    switch (off) {
++    case 0x1c:      /* FSTS: TX drains at once; RX count is what the transfer has left, up to the 64-byte FIFO */
++        *v = MIN(s->qspi_rx, 64);
++        return true;
++    case 0x300:
++        *v = 0xff;
++        if (s->qspi_rx) {
++            *v = qspi_rx_byte(s);
++        }
++        return true;
++    }
++    return false;
++}
++
++static void qspi_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    uint32_t *r = reg(s, QSPI0 + off);
++
++    switch (off) {
++    case 0x08:      /* TCFG: CS level against its polarity, START */
++        if (((v >> 7) ^ (v >> 2)) & 1) {
++            if (!s->nor.cs) {
++                nor_select(s, true);
++            }
++        } else {
++            nor_select(s, false);
++        }
++        if (v & (1u << 31)) {
++            s->qspi_tx = *reg(s, QSPI0 + 0x34) & 0xffffff;
++            s->qspi_rx = (*reg(s, QSPI0 + 0x30) & 0xffffff) - s->qspi_tx;
++            s->qspi_data = false;
++            s->qspi_dummy = (*reg(s, QSPI0 + 0x38) >> 24) & 0xf;
++            if (!s->qspi_tx) {
++                qspi_dummies(s);
++            }
++            v &= ~(1u << 31);
++            *reg(s, QSPI0 + 0x14) &= ~(1 << 12);
++            *r = v;
++            if (!s->qspi_tx && !s->qspi_rx) {
++                *reg(s, QSPI0 + 0x14) |= 1 << 12;
++            }
++            qspi_dma(s);
++            return;
++        }
++        break;
++    case 0x14:      /* ISTS: write 1 to clear */
++        *r &= ~v;
++        return;
++    case 0x200:
++        nor_tx(s, v);
++        if (s->qspi_tx && !--s->qspi_tx) {
++            qspi_dummies(s);
++            if (!s->qspi_rx) {
++                *reg(s, QSPI0 + 0x14) |= 1 << 12;
++            }
++        }
++        return;
++    }
++    *r = v;
++}
++
++/* ---- DMA (hal_dma_def_v1x.c): per channel a linked list of tasks {cfg, src, dst, len, delay, next} ---- */
++
++#define DMA_END 0xfffff800
++
++static void dma_flag(NanoState *s, int ch, uint32_t why)    /* why: 1 half a task, 2 a task, 4 the list done */
++{
++    uint32_t *sta = reg(s, DMA + 0x10);
++    *sta |= (why << (4 * ch)) & *reg(s, DMA + 0x00);
++    qemu_set_irq(s->irq[IRQ_DMA], *sta != 0);
++}
++
++static void dma_regs(NanoState *s, int ch, const uint32_t *t)
++{
++    hwaddr c = DMA + 0x100 + ch * 0x40;
++    bool src_fixed = t[0] >> 8 & 1, dst_fixed = t[0] >> 24 & 1;
++
++    *reg(s, c + 0x0c) = t[0];
++    *reg(s, c + 0x10) = t[1] + (src_fixed ? 0 : s->dma_off[ch]);
++    *reg(s, c + 0x14) = t[2] + (dst_fixed ? 0 : s->dma_off[ch]);
++    *reg(s, c + 0x18) = t[3] - s->dma_off[ch];
++}
++
++/* Moves up to n bytes between buf and memory on the running channel whose task serves this device port
++ * (to_mem: the device gives buf). Returns how many bytes moved. */
++static int dma_find(NanoState *s, unsigned port, bool to_mem)
++{
++    for (int ch = 0; ch < 8; ch++) {
++        uint32_t task = *reg(s, DMA + 0x100 + ch * 0x40 + 0x08), cfg;
++
++        if (!(*reg(s, DMA + 0x30) & (1 << ch)) || task == DMA_END) {
++            continue;
++        }
++        cpu_physical_memory_read(task, &cfg, 4);
++        if ((to_mem ? cfg & 0x3f : cfg >> 16 & 0x3f) == port) {
++            return ch;
++        }
++    }
++    return -1;
++}
++
++static unsigned dma_port(NanoState *s, unsigned port, bool to_mem, uint8_t *buf, unsigned n)
++{
++    int ch = absent(s, "dma") ? -1 : dma_find(s, port, to_mem);
++
++    if (ch >= 0) {
++        uint32_t *task = reg(s, DMA + 0x100 + ch * 0x40 + 0x08), t[6];
++        unsigned moved = 0;
++
++        cpu_physical_memory_read(*task, t, sizeof(t));
++        while (moved < n && *task != DMA_END) {
++            uint32_t off = s->dma_off[ch], k = MIN(n - moved, t[3] - off);
++            if (to_mem) {
++                cpu_physical_memory_write(t[2] + off, buf + moved, k);
++            } else {
++                cpu_physical_memory_read(t[1] + off, buf + moved, k);
++            }
++            moved += k;
++            s->dma_off[ch] = off += k;
++            if (off * 2 >= t[3] && (off - k) * 2 < t[3]) {
++                dma_flag(s, ch, 1);
++            }
++            if (off == t[3]) {
++                s->dma_off[ch] = 0;
++                *task = t[5];
++                (*reg(s, DMA + 0x100 + ch * 0x40 + 0x30))++;     /* PKG_NUM: tasks done */
++                dma_flag(s, ch, 2);
++                if (*task == DMA_END) {
++                    *reg(s, DMA + 0x30) &= ~(1 << ch);
++                    dma_flag(s, ch, 4);
++                    break;
++                }
++                cpu_physical_memory_read(*task, t, sizeof(t));
++            }
++        }
++        dma_regs(s, ch, t);
++        return moved;
++    }
++    return 0;
++}
++
++static void qspi_dma(NanoState *s)
++{
++    uint8_t buf[256];
++    unsigned n;
++
++    while (s->qspi_tx && (n = dma_port(s, PORT_SPI0, false, buf, MIN(s->qspi_tx, sizeof(buf))))) {
++        for (unsigned i = 0; i < n; i++) {
++            qspi_write(s, 0x200, buf[i]);
++        }
++    }
++    while (s->qspi_rx && dma_find(s, PORT_SPI0, true) >= 0) {
++        n = MIN(s->qspi_rx, sizeof(buf));
++        for (unsigned i = 0; i < n; i++) {
++            buf[i] = qspi_rx_byte(s);
++        }
++        dma_port(s, PORT_SPI0, true, buf, n);
++    }
++}
++
++static void dma_start(NanoState *s, int ch)
++{
++    uint32_t *task = reg(s, DMA + 0x100 + ch * 0x40 + 0x08), t[6];
++
++    s->dma_off[ch] = 0;
++    *reg(s, DMA + 0x100 + ch * 0x40 + 0x30) = 0;
++    *reg(s, DMA + 0x30) |= 1 << ch;
++    if (absent(s, "dma")) {
++        return;
++    }
++    while (*task != DMA_END) {
++        cpu_physical_memory_read(*task, t, sizeof(t));
++        TRACE(s, "dma ch%d task %08x: cfg %08x %08x -> %08x, %u bytes, next %08x\n", ch, *task, t[0], t[1], t[2], t[3], t[5]);
++        dma_regs(s, ch, t);
++        if ((t[0] & 0x3f) != PORT_DRAM || (t[0] >> 16 & 0x3f) != PORT_DRAM) {
++            qspi_dma(s);
++            return;
++        }
++        if (*reg(s, DMA + 0x100 + ch * 0x40 + 0x04) & 0x10) {        /* memset with MEMSET_VAL */
++            uint32_t v = *reg(s, DMA + 0x100 + ch * 0x40 + 0x34);
++            for (uint32_t i = 0; i < t[3]; i += 4) {
++                cpu_physical_memory_write(t[2] + i, &v, MIN(4, t[3] - i));
++            }
++        } else {
++            g_autofree uint8_t *buf = g_malloc(t[3]);
++            cpu_physical_memory_read(t[1], buf, t[3]);
++            cpu_physical_memory_write(t[2], buf, t[3]);
++        }
++        *task = t[5];
++        (*reg(s, DMA + 0x100 + ch * 0x40 + 0x30))++;
++        dma_flag(s, ch, 2);
++    }
++    *reg(s, DMA + 0x30) &= ~(1 << ch);
++    *reg(s, DMA + 0x100 + ch * 0x40 + 0x18) = 0;
++    dma_flag(s, ch, 4);
++}
++
++static void dma_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    uint32_t *r = reg(s, DMA + off);
++    int ch = (off - 0x100) / 0x40;
++
++    if (off == 0x10) {
++        *r &= ~v;
++        qemu_set_irq(s->irq[IRQ_DMA], *r != 0);
++        return;
++    }
++    *r = v;
++    if (off >= 0x100 && (off & 0x3f) == 0) {    /* CH_EN */
++        if (v & 1) {
++            dma_start(s, ch);
++        } else {
++            *reg(s, DMA + 0x30) &= ~(1 << ch);
++        }
++    }
++}
++
++/* ---- I2C (hal_i2c.c, DesignWare-like): polled master; every address answers ---- */
++
++/* The codec, a Nuvoton NAU88L21 at 0x1b on I2C2: 16-bit register address, then 16-bit values, big endian. */
++#define CODEC_BUS 2
++#define CODEC_ADDR 0x1b
++
++static uint8_t i2c_dev_read(NanoState *s, unsigned bus, unsigned addr)
++{
++    uint16_t v;
++
++    if (bus != CODEC_BUS || addr != CODEC_ADDR) {
++        return 0xff;
++    }
++    v = s->codec[s->codec_reg & 0xff];
++    if (s->codec_n++ & 1) {
++        s->codec_reg++;
++        return v;
++    }
++    return v >> 8;
++}
++
++static void i2c_dev_write(NanoState *s, unsigned bus, unsigned addr, int byte)  /* byte -1: a (re)start */
++{
++    if (bus != CODEC_BUS || addr != CODEC_ADDR) {
++        TRACE(s, "i2c%u %02x: %d, no device\n", bus, addr, byte);
++        return;
++    }
++    if (byte < 0) {
++        s->codec_n = 0;
++        return;
++    }
++    switch (s->codec_n++) {
++    case 0: case 1:
++        s->codec_reg = s->codec_reg << 8 | byte;
++        break;
++    case 2:
++        s->codec[s->codec_reg & 0xff] = byte << 8;
++        break;
++    case 3:
++        s->codec[s->codec_reg & 0xff] |= byte;
++        TRACE(s, "codec %02x = %04x\n", s->codec_reg & 0xff, s->codec[s->codec_reg & 0xff]);
++        s->codec_n = 2;
++        s->codec_reg++;
++        break;
++    }
++}
++
++static bool i2c_read(NanoState *s, unsigned bus, hwaddr off, uint32_t *v)
++{
++    switch (off) {
++    case 0x10:
++        *v = 0;
++        if (s->i2c_rxn[bus]) {
++            *v = s->i2c_rx[bus][0];
++            memmove(s->i2c_rx[bus], s->i2c_rx[bus] + 1, --s->i2c_rxn[bus]);
++        }
++        return true;
++    case 0x4c:
++        *v = *reg(s, I2C0 + bus * 0x1000 + 0x48) & 1;
++        return true;
++    case 0x98:
++        *v = 0;
++        return true;
++    case 0x9c:
++        *v = s->i2c_rxn[bus];
++        return true;
++    }
++    return false;
++}
++
++static void i2c_write(NanoState *s, unsigned bus, hwaddr off, uint32_t v)
++{
++    hwaddr base = I2C0 + bus * 0x1000;
++    unsigned tar = *reg(s, base + 0x04) & 0x3ff;
++
++    switch (off) {
++    case 0x10:      /* DATA_CMD: bit 8 read, bit 9 stop after it, bit 10 restart before it */
++        if (bus != CODEC_BUS || tar != CODEC_ADDR || absent(s, "codec")) {
++            TRACE(s, "i2c%u %02x: no ACK\n", bus, tar);
++            *reg(s, base + 0x54) = 1;                       /* TX_ABRT_SOURCE: 7-bit address not acknowledged */
++            *reg(s, base + 0x40) |= 1 << 6 | 1 << 9;        /* TX_ABRT, STOP_DET */
++            s->i2c_started[bus] = false;
++            return;
++        }
++        if (!s->i2c_started[bus] || (v & (1 << 10))) {
++            i2c_dev_write(s, bus, tar, -1);
++            s->i2c_started[bus] = true;
++        }
++        if (v & (1 << 8)) {
++            if (s->i2c_rxn[bus] < 64) {
++                s->i2c_rx[bus][s->i2c_rxn[bus]++] = i2c_dev_read(s, bus, tar);
++            }
++        } else {
++            i2c_dev_write(s, bus, tar, v & 0xff);
++        }
++        if (v & (1 << 9)) {
++            s->i2c_started[bus] = false;
++            *reg(s, base + 0x40) |= 1 << 9;     /* STOP_DET */
++        }
++        return;
++    case 0x3c:      /* INTR_CLR */
++        *reg(s, base + 0x40) &= ~v;
++        return;
++    case 0x48:
++        if (!(v & 1)) {
++            s->i2c_rxn[bus] = 0;
++            s->i2c_started[bus] = false;
++        }
++        break;
++    }
++    *reg(s, base + off) = v;
++}
++
++/* ---- GPIO (aic_hal_gpio.c): 0x100 per group, pin config at 0x80 + 4 * pin ---- */
++
++static uint32_t gpio_level(NanoState *s, int g)
++{
++    uint32_t out = 0;
++
++    for (int p = 0; p < 32; p++) {
++        if (((*reg(s, GPIO + g * 0x100 + 0x80 + p * 4) >> 16) & 3) == 2) {
++            out |= 1u << p;
++        }
++    }
++    return (*reg(s, GPIO + g * 0x100 + 0x04) & out) | (s->gpio_in[g] & ~out);
++}
++
++static void gpio_irq(NanoState *s, int g)
++{
++    qemu_set_irq(s->irq[IRQ_GPIO + g], (*reg(s, GPIO + g * 0x100 + 0x0c) & *reg(s, GPIO + g * 0x100 + 0x08)) != 0);
++}
++
++static void gpio_set_input(NanoState *s, int g, int p, bool level)
++{
++    bool was = s->gpio_in[g] >> p & 1;
++    unsigned mode = (*reg(s, GPIO + g * 0x100 + 0x80 + p * 4) >> 12) & 7;
++
++    s->gpio_in[g] = deposit32(s->gpio_in[g], p, 1, level);
++    if ((mode == 0 && was && !level) || (mode == 1 && !was && level) || (mode == 4 && was != level) ||
++        (mode == 2 && !level) || (mode == 3 && level)) {
++        *reg(s, GPIO + g * 0x100 + 0x0c) |= 1u << p;
++        gpio_irq(s, g);
++    }
++}
++
++static void gpio_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    int g = off >> 8;
++    uint32_t *out = reg(s, GPIO + g * 0x100 + 0x04);
++
++    switch (off & 0xff) {
++    case 0x0c:
++        *reg(s, GPIO + off) &= ~v;
++        break;
++    case 0x10:
++        *out &= ~v;
++        break;
++    case 0x14:
++        *out |= v;
++        break;
++    case 0x18:
++        *out ^= v;
++        break;
++    default:
++        *reg(s, GPIO + off) = v;
++    }
++    gpio_irq(s, g);
++}
++
++/* ---- display: DE UI layer -> DBI SPI (LCD block) -> ST7789-class panel ---- */
++
++static void panel_command(NanoState *s, uint8_t cmd, const uint8_t *d, unsigned n)
++{
++    if (s->trace) {
++        g_autoptr(GString) line = g_string_new(NULL);
++        for (unsigned i = 0; i < n; i++) {
++            g_string_append_printf(line, " %02x", d[i]);
++        }
++        TRACE(s, "panel %02x%s\n", cmd, line->str);
++    }
++    switch (cmd) {
++    case 0x2a: case 0x2b:
++        if (n >= 4) {
++            s->panel_win[(cmd - 0x2a) * 2] = d[0] << 8 | d[1];
++            s->panel_win[(cmd - 0x2a) * 2 + 1] = d[2] << 8 | d[3];
++        }
++        break;
++    case 0x36:
++        s->panel_madctl = n ? d[0] : 0;
++        break;
++    case 0x28: case 0x29:
++        s->panel_on = cmd == 0x29;
++        break;
++    }
++}
++
++/* One frame of the DE's UI layer into the panel window, in the order MADCTL gives (MY, MX, MV). Only RGB565, the
++ * format the stock firmware sets; any other is traced and not shown. */
++static void panel_frame(NanoState *s)
++{
++    uint32_t ctl = *reg(s, DE + 0xa0), size = *reg(s, DE + 0xc0), stride = *reg(s, DE + 0xc8) & 0x7fff;
++    uint32_t addr = *reg(s, DE + 0xcc), fmt = (ctl >> 8) & 0x7f;
++    unsigned w = (size & 0x1fff) + 1, h = (size >> 16 & 0x1fff) + 1;
++    unsigned x0 = s->panel_win[0], x1 = s->panel_win[1], y0 = s->panel_win[2], y1 = s->panel_win[3];
++    bool mv = s->panel_madctl & 0x20, mx = s->panel_madctl & 0x40, my = s->panel_madctl & 0x80;
++    g_autofree uint8_t *line = g_malloc(stride);
++    unsigned col = x0, row = y0;
++
++    if (!(ctl & 1) || !(*reg(s, DE + 0xb0) & 1) || !(*reg(s, LCD) & 1) || !stride) {
++        return;
++    }
++    if (fmt != 0x0e) {
++        TRACE(s, "DE UI layer format %02x not modelled\n", fmt);
++        return;
++    }
++    for (unsigned y = 0; y < h; y++) {
++        cpu_physical_memory_read(addr + y * stride, line, stride);
++        for (unsigned x = 0; x < w && x * 2 < stride; x++) {
++            uint16_t c = lduw_le_p(line + x * 2);
++            unsigned gx = mv ? row : col, gy = mv ? col : row;
++            gx = mx ? 239 - gx : gx;
++            gy = my ? 319 - gy : gy;
++            if (gx < 240 && gy < 320) {
++                s->gram[gy * 240 + gx] = c;
++            }
++            if (++col > x1) {
++                col = x0;
++                if (++row > y1) {
++                    row = y0;
++                }
++            }
++        }
++    }
++    for (unsigned y = 0; y < SCREEN_H; y++) {      /* the glass is mounted turned a quarter */
++        for (unsigned x = 0; x < SCREEN_W; x++) {
++            uint16_t c = s->panel_on ? s->gram[x * 240 + (239 - y)] : 0;
++            s->screen[y * SCREEN_W + x] = (c >> 11) * 255 / 31 << 16 | ((c >> 5) & 63) * 255 / 63 << 8 | (c & 31) * 255 / 31;
++        }
++    }
++}
++
++static void de_vblank(void *opaque)
++{
++    NanoState *s = opaque;
++    uint32_t *sta = reg(s, DE + 0x1d8);
++
++    if (!(*reg(s, DE + 0x1d0) & 1)) {
++        return;
++    }
++    panel_frame(s);
++    *sta |= !absent(s, "vblank");
++    qemu_set_irq(s->irq[IRQ_DE], (*sta & *reg(s, DE + 0x1d4)) != 0);
++    timer_mod(s->vblank, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
++}
++
++static void de_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    uint32_t *r = reg(s, DE + off);
++
++    if (off == 0x1d8) {
++        *r &= ~v;
++    } else {
++        *r = v;
++    }
++    if (off == 0x1d0 && (v & 1) && !timer_pending(s->vblank)) {
++        timer_mod(s->vblank, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
++    }
++    qemu_set_irq(s->irq[IRQ_DE], (*reg(s, DE + 0x1d8) & *reg(s, DE + 0x1d4)) != 0);
++}
++
++/* DBI SPI (aic_hal_dbi.c): command in WR_CMD, its bytes through WR_DATA, sent by WR_CTL */
++static void lcd_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    switch (off) {
++    case 0x20c:
++        s->panel_cmd = v;
++        s->dbi_n = 0;
++        return;
++    case 0x210:
++        if (s->dbi_n < sizeof(s->dbi)) {
++            s->dbi[s->dbi_n++] = v;
++        }
++        return;
++    case 0x214:
++        if (v & 1) {
++            panel_command(s, s->panel_cmd, s->dbi, MIN(s->dbi_n, v >> 8));
++        }
++        return;
++    }
++    *reg(s, LCD + off) = v;
++}
++
++/* ---- UARTs (DW 8250): nothing on the other end; UART0 is the console ---- */
++
++static uint16_t crc16_ccitt(const uint8_t *p, unsigned n)
++{
++    uint16_t c = 0xffff;
++
++    while (n--) {
++        c ^= *p++ << 8;
++        for (int i = 0; i < 8; i++) {
++            c = c & 0x8000 ? c << 1 ^ 0x1021 : c << 1;
++        }
++    }
++    return c;
++}
++
++/* UART5 carries the BLE module's frames: a5, type, length (LE16), 2 bytes, payload, CRC-16/CCITT-FALSE over all
++ * before it, LE. The module answers the version query (payload 12) with 13, its version, the name length, the name. */
++static void ble_tx(NanoState *s, uint8_t b)
++{
++    unsigned len;
++
++    if (s->ble_n == 0 && b != 0xa5) {
++        return;
++    }
++    s->ble[s->ble_n++] = b;
++    len = s->ble_n >= 4 ? (s->ble[2] | s->ble[3] << 8) : 0;
++    if (s->ble_n == MIN(8 + len, sizeof(s->ble))) {
++        if (s->ble[6] == 0x12 && !absent(s, "ble")) {
++            static const char name[] = "nanocore ble";
++            uint8_t r[6 + 3 + sizeof(name) + 2] = { 0xa5, s->ble[1], 3 + sizeof(name), 0 };
++            uint16_t c;
++
++            r[6] = 0x13;
++            r[7] = ldub_phys(&address_space_memory, 0x301139b5);    /* the version this firmware expects */
++            r[8] = sizeof(name) - 1;
++            memcpy(r + 9, name, sizeof(name));
++            c = crc16_ccitt(r, sizeof(r) - 2);
++            r[sizeof(r) - 2] = c;
++            r[sizeof(r) - 1] = c >> 8;
++            dma_port(s, PORT_UART5, true, r, sizeof(r));
++            s->ble_timeout = true;
++            qemu_set_irq(s->irq[IRQ_UART5], 1);
++        }
++        s->ble_n = 0;
++    }
++}
++
++static bool uart_read(NanoState *s, hwaddr blk, hwaddr off, uint32_t *v)
++{
++    if (blk == UART0 + 0x5000 && off == 0x08 && s->ble_timeout) {
++        s->ble_timeout = false;
++        qemu_set_irq(s->irq[IRQ_UART5], 0);
++        *v = 0xcc;
++        return true;
++    }
++    switch (off) {
++    case 0x14:
++        *v = 0x60;          /* LSR: transmitter empty, no data */
++        return true;
++    case 0x7c:
++        *v = 0x06;          /* USR: TX FIFO not full and empty, not busy */
++        return true;
++    case 0x00:
++        *v = 0;
++        return true;
++    }
++    return false;
++}
++
++/* ---- the IO space ---- */
++
++/* WDT (hal_wdt.c): a 32 kHz count, cleared by OP a1c55555 then a1caaaaa; reaching RST_THD0 resets the chip */
++static void wdt_arm(NanoState *s)
++{
++    if (!(*reg(s, WDT) & 1)) {
++        timer_del(s->wdt);
++    } else {
++        timer_mod(s->wdt, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + muldiv64(*reg(s, WDT + 0x48), NANOSECONDS_PER_SECOND, 32000));
++    }
++}
++
++static void wdt_expired(void *opaque)
++{
++    TRACE((NanoState *)opaque, "watchdog reset\n");
++    error_report("nanocore: watchdog reset at %.3f s", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
++    qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++/* trace: the same register read from the same pc again and again is the firmware waiting on it */
++static void poll_note(NanoState *s, hwaddr addr, uint32_t v)
++{
++    uint32_t pc = cpu_env(current_cpu)->pc;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (addr == s->poll_addr && pc == s->poll_pc) {
++        s->poll_reads++;
++        s->poll_v = v;
++        return;
++    }
++    if (s->poll_reads > 2 && now - s->poll_since > SCALE_MS) {
++        TRACE(s, "poll %08x pc %08x: %u reads over %.3f ms, last %08x\n", (unsigned)s->poll_addr, s->poll_pc,
++              s->poll_reads, (now - s->poll_since) / 1e6, s->poll_v);
++    }
++    s->poll_addr = addr;
++    s->poll_pc = pc;
++    s->poll_v = v;
++    s->poll_reads = 1;
++    s->poll_since = now;
++}
++
++/* ---- Audio: I2S0 (hal_i2s.c) as master, two 32-bit slots, both DMA'd; the NAU88L21 on the other side ---- */
++
++static double db(double v)
++{
++    return pow(10, v / 20);
++}
++
++/* the codec's digital volume: 0 mutes, 0xcf is 0 dB, 0.5 dB a step */
++static double codec_volume(unsigned v)
++{
++    return v ? db((v - 0xcf) * 0.5) : 0;
++}
++
++static int32_t q31(double x)
++{
++    return x >= 2147483647.0 ? INT32_MAX : x <= -2147483648.0 ? INT32_MIN : (int32_t)x;
++}
++
++/* One 64-frame period of the I2S clocks: the ADC word goes to the RX DMA, the TX DMA's word to the DACs. The guitar
++ * jack is the codec's left input; the right ADC has nothing on it. Outputs: the 6.35 mm jack (mono, wired to the
++ * left DAC here: the board's wiring is not known), then the headphone left and right. */
++static void audio_period(void *opaque)
++{
++    NanoState *s = opaque;
++    uint16_t *c = s->codec;
++    uint32_t ctl = *reg(s, I2S0), drq = *reg(s, I2S0 + 0x1c);
++    int32_t words[STEP * 2] = { 0 };
++    int at = s->frames % FRAMES;
++    double in = (c[0x01] >> 8 & 1) * codec_volume(c[0x35] & 0xff) * db((int)(c[0x7e] >> 8 & 0x3f) - 1);
++    double hp = !(c[0x31] >> 9 & 1);
++    double l = (c[0x01] >> 10 & 1) * hp * codec_volume(c[0x34] & 0xff) * db(-3.0 * (c[0x32] >> 4 & 3));
++    double r = (c[0x01] >> 11 & 1) * hp * codec_volume(c[0x34] >> 8) * db(-3.0 * (c[0x32] & 3));
++
++    if (absent(s, "i2s")) {
++        ctl = 0;
++    }
++    if ((ctl & 3) == 3 && (drq & 8)) {
++        for (int f = 0; f < STEP; f++) {
++            words[2 * f] = q31(s->in[at + f] * in) & ~0xff;     /* a 24-bit converter */
++        }
++        dma_port(s, PORT_I2S0, true, (uint8_t *)words, sizeof(words));
++        memset(words, 0, sizeof(words));
++    }
++    if ((ctl & 5) == 5 && (drq & 0x80) && (ctl & 0x100)) {
++        s->tx_short |= dma_port(s, PORT_I2S0, false, (uint8_t *)words, sizeof(words)) < sizeof(words);
++    }
++    for (int f = 0; f < STEP; f++) {
++        s->out[N_OUT * (at + f)] = s->out[N_OUT * (at + f) + 1] = q31((words[2 * f] & ~0xff) * l);
++        s->out[N_OUT * (at + f) + 2] = q31((words[2 * f + 1] & ~0xff) * r);
++    }
++    s->frames += STEP;
++    if (!(s->frames % FRAMES)) {
++        s->late += s->tx_short;
++        s->tx_short = false;
++        pedal_link_exchange(s->link, s->out, s->in, FRAMES, s->late);
++    }
++    timer_mod(s->audio, muldiv64(s->frames, NANOSECONDS_PER_SECOND, RATE));
++}
++
++/* ---- Controls: two encoders with push (enc_poll's pins), the power key, the battery on the ADC ---- */
++
++/* A detent: the direction pin, then one pulse on the pin that interrupts. One per millisecond, so the ISR sees each. */
++static void knobs_step(void *opaque)
++{
++    NanoState *s = opaque;
++    static const struct { int g, irq, dir; } pin[2] = { { GPIO_B, 5, 6 }, { GPIO_E, 9, 10 } };
++
++    for (int k = 0; k < 2; k++) {
++        if (s->turns[k]) {
++            gpio_set_input(s, pin[k].g, pin[k].dir, s->turns[k] < 0);   /* low: the UI steps forward and values rise */
++            gpio_set_input(s, pin[k].g, pin[k].irq, false);
++            gpio_set_input(s, pin[k].g, pin[k].irq, true);
++            s->turns[k] -= s->turns[k] > 0 ? 1 : -1;
++        }
++    }
++    if (s->turns[0] || s->turns[1]) {
++        timer_mod(s->knobs, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++    }
++}
++
++static void power_on_released(void *opaque)
++{
++    gpio_set_input(opaque, GPIO_B, 4, false);       /* the power key reads high while held */
++}
++
++static void control(void *opaque, unsigned id, int32_t v)
++{
++    NanoState *s = opaque;
++
++    switch (id) {
++    case CTL_MASTER_TURN: case CTL_SELECTOR_TURN:
++        s->turns[id == CTL_SELECTOR_TURN] += v;
++        if (!timer_pending(s->knobs)) {
++            timer_mod(s->knobs, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++        }
++        break;
++    case CTL_MASTER_PUSH:
++        gpio_set_input(s, GPIO_B, 7, !v);
++        break;
++    case CTL_SELECTOR_PUSH:
++        gpio_set_input(s, GPIO_E, 11, !v);
++        break;
++    case CTL_POWER:         /* still held from switching on: a release comes with power_on_released */
++        if (v || !timer_pending(s->power_on)) {
++            timer_del(s->power_on);
++            gpio_set_input(s, GPIO_B, 4, v);
++        }
++        break;
++    case CTL_BATTERY:
++        s->battery = v;
++        break;
++    }
++}
++
++/* GPAI (hal_gpai.c): channel 4 in period mode, one sample a period into its FIFO, data-ready interrupt */
++static void gpai_sample(void *opaque)
++{
++    NanoState *s = opaque;
++    uint32_t *intr = reg(s, GPAI + 0x04), *chint = reg(s, GPAI + 0x204);
++
++    if ((*reg(s, GPAI) & (1 << 12 | 1)) == (1 << 12 | 1) && (*reg(s, GPAI + 0x200) & 2) && !absent(s, "gpai")) {
++        *reg(s, GPAI + 0x224) = s->battery;
++        *reg(s, GPAI + 0x220) = (*reg(s, GPAI + 0x220) & ~(0x7f << 24)) | 1 << 24;
++        if (*chint & 1) {
++            *chint |= 1 << 16;
++            *intr |= 1 << (16 + 4);
++        }
++    }
++    qemu_set_irq(s->irq[IRQ_GPAI], (*intr >> 16 & *intr & 0xff) != 0);
++    timer_mod(s->gpai, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10 * SCALE_MS);
++}
++
++static bool gpai_read(NanoState *s, hwaddr off, uint32_t *v)
++{
++    *v = *reg(s, GPAI + off);
++    if (off == 0x224) {
++        *reg(s, GPAI + 0x220) &= ~(0x7f << 24);         /* the FIFO held one sample */
++    }
++    return true;
++}
++
++static void gpai_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    uint32_t *r = reg(s, GPAI + off);
++
++    if (off == 0x04) {          /* INTR: flags write 1 to clear */
++        *r = (*r & ~v & 0xffff0000) | (v & 0xffff);
++    } else if (off == 0x204) {  /* CHnINT: flags write 1 to clear, and with them the channel's flag in INTR */
++        *r = (*r & ~v & 0xffff0000) | (v & 0xffff);
++        *reg(s, GPAI + 0x04) &= *r >> 16 ? ~0u : ~(1u << 20);
++    } else {
++        *r = v;
++    }
++    qemu_set_irq(s->irq[IRQ_GPAI], (*reg(s, GPAI + 0x04) >> 16 & *reg(s, GPAI + 0x04) & 0xff) != 0);
++}
++
++static bool dev_read(NanoState *s, hwaddr addr, uint32_t *v)
++{
++    hwaddr blk = addr & ~0xfffull, off = addr & 0xfff;
++
++    if (blk == QSPI0) {
++        return qspi_read(s, off, v) || (*v = *reg(s, addr), true);
++    }
++    if (blk >= UART0 && blk <= UART7) {
++        return uart_read(s, blk, off, v) || (*v = *reg(s, addr), true);
++    }
++    if (blk == DMA) {
++        *v = *reg(s, addr);
++        return true;
++    }
++    if (blk == GPAI) {
++        return gpai_read(s, off, v);
++    }
++    if (addr == USB_DEV) {
++        *v = *reg(s, addr) | !absent(s, "usb") << 2;    /* AHB idle; no cable, so nothing else ever happens */
++        return true;
++    }
++    if (addr == LCD + 0x22c) {
++        *v = absent(s, "lcd") ? 0 : 0x2;    /* DBI SPI: TX FIFO empty, not busy */
++        return true;
++    }
++    if (blk == LCD || (blk >= DE && blk < DE + 0x1000)) {
++        *v = *reg(s, addr);
++        return true;
++    }
++    if (blk == GPIO && (off & 0xff) == 0 && off < 0x800) {
++        *v = gpio_level(s, off >> 8);
++        return true;
++    }
++    if (blk == GPIO) {
++        *v = *reg(s, addr);
++        return true;
++    }
++    if (blk >= I2C0 && blk <= I2C3) {
++        return i2c_read(s, (blk - I2C0) >> 12, off, v) || (*v = *reg(s, addr), true);
++    }
++    return false;
++}
++
++static bool dev_write(NanoState *s, hwaddr addr, uint32_t v)
++{
++    hwaddr blk = addr & ~0xfffull, off = addr & 0xfff;
++
++    if (blk == QSPI0) {
++        qspi_write(s, off, v);
++    } else if (blk == DMA) {
++        dma_write(s, off, v);
++    } else if (blk == GPIO) {
++        gpio_write(s, off, v);
++    } else if (blk == LCD) {
++        lcd_write(s, off, v);
++    } else if (blk >= DE && blk < DE + 0x1000) {
++        de_write(s, addr - DE, v);
++    } else if (blk >= I2C0 && blk <= I2C3) {
++        i2c_write(s, (blk - I2C0) >> 12, off, v);
++    } else if (blk == GPAI) {
++        gpai_write(s, off, v);
++    } else if (addr == SPIENC + 0x08) {      /* ISR: write 1 to clear */
++        *reg(s, addr) &= ~v;
++    } else if (addr == SID && !absent(s, "sid")) {      /* eFuse read: done at once, the fuses blank */
++        *reg(s, addr) = v & ~0x10u;
++    } else if (addr == USB_DEV + 0x04 && !absent(s, "usb")) {   /* core soft reset and FIFO flushes end at once */
++        *reg(s, addr) = v & ~0x37u;
++    } else if (addr == ADCIM + 0x04 && !absent(s, "adcim")) {   /* CALCSR: calibration ends at once, offset ideal */
++        *reg(s, addr) = (v & 0xf000fffe) | 0x832 << 16;
++    } else if (addr == WDT || addr == WDT + 0x48) {
++        *reg(s, addr) = v;
++        wdt_arm(s);
++    } else if (addr == WDT + 0xe8) {
++        if (s->wdt_key && v == 0xa1caaaaa) {
++            wdt_arm(s);
++        }
++        s->wdt_key = v == 0xa1c55555;
++    } else if (blk >= UART0 && blk <= UART7) {
++        if (blk == UART0 && off == 0) {
++            fputc(v, stderr);
++        }
++        if (blk == UART0 + 0x5000 && off == 0) {
++            ble_tx(s, v);
++        }
++        *reg(s, addr) = v;
++    } else {
++        return false;
++    }
++    return true;
++}
++
++static uint64_t io_read(void *opaque, hwaddr a, unsigned size)
++{
++    NanoState *s = opaque;
++    hwaddr addr = IO_BASE + a;
++    uint32_t v;
++
++    if (size < 4 && (addr & 0xfff) == 0x300 && (addr & ~0xfffull) == QSPI0) {
++        dev_read(s, addr, &v);              /* byte FIFO */
++        return v & 0xff;
++    }
++    if (!dev_read(s, addr & ~3ull, &v)) {
++        v = *reg(s, addr & ~3ull);
++        unmodelled(s, addr, false, v);
++    }
++    if (s->trace) {
++        poll_note(s, addr, v);
++    }
++    return extract32(v, (addr & 3) * 8, size * 8);
++}
++
++/* flags a written 1 clears: a byte write must not clear the other bytes' flags */
++static uint32_t w1c_bits(hwaddr addr)
++{
++    hwaddr off = addr & 0xfff;
++
++    if (addr == DMA + 0x10 || addr == QSPI0 + 0x14 || addr == SPIENC + 0x08 || addr == DE + 0x1d8 ||
++        ((addr & ~0xfffull) == GPIO && (off & 0xff) == 0x0c)) {
++        return ~0u;
++    }
++    return addr == GPAI + 0x04 || addr == GPAI + 0x204 ? 0xffff0000 : 0;
++}
++
++static void io_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
++{
++    NanoState *s = opaque;
++    hwaddr addr = IO_BASE + a;
++    uint32_t v = val;
++
++    if (size < 4 && !((addr & 0xfff) == 0x200 && (addr & ~0xfffull) == QSPI0)) {
++        v = deposit32(*reg(s, addr & ~3ull) & ~w1c_bits(addr & ~3ull), (addr & 3) * 8, size * 8, val);
++    }
++    if (!(addr >= QSPI0 && addr < QSPI0 + 0x1000) && !(addr >= LCD + 0x20c && addr <= LCD + 0x214)) {
++        TRACE(s, "w %08x = %08x pc %08x\n", (unsigned)addr, v, (unsigned)cpu_env(current_cpu)->pc);
++    }
++    if (!dev_write(s, addr & ~3ull, v)) {
++        *reg(s, addr & ~3ull) = v;
++        unmodelled(s, addr, true, v);
++    }
++}
++
++static const MemoryRegionOps io_ops = {
++    .read = io_read, .write = io_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static MemoryRegion *ram(const char *name, hwaddr base, hwaddr size)
++{
++    MemoryRegion *mr = g_new(MemoryRegion, 1);
++    memory_region_init_ram(mr, NULL, name, size, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), base, mr);
++    return mr;
++}
++
++/* The D13x TCMs are carved out of SRAM and the SPL loads the firmware into them before it enables them, so the
++ * CPU model's TCM (fresh RAM overlaid when mitcmcr/mdtcmcr enable it) must be a view of the SRAM instead. */
++static MemoryRegion *tcm(MemoryRegion *sram, hwaddr offset)
++{
++    MemoryRegion *mr = g_new(MemoryRegion, 1);
++    memory_region_init_alias(mr, NULL, "tcm", sram, offset, 128 * KiB);
++    memory_region_add_subregion_overlap(get_system_memory(), 0x30040000 + offset, mr, 1);
++    memory_region_set_enabled(mr, false);
++    return mr;
++}
++
++static void nanocore_reset(void *opaque)
++{
++    NanoState *s = opaque;
++    s->cpu->env.pc = s->entry;
++    s->cpu->env.gpr[10] = 4 | (4 << 4);    /* boot params a0 from the SPL: BD_SPINOR on BC_SPI0, cold boot */
++}
++
++static void nanocore_init(MachineState *m)
++{
++    NanoState *s = (NanoState *)m;
++    DeviceState *clic;
++    qemu_irq coret[2];
++
++    s->cpu = RISCV_CPU(object_new(m->cpu_type));
++    object_property_set_bool(OBJECT(s->cpu), "xtheadmempair", true, &error_fatal);
++    object_property_set_bool(OBJECT(s->cpu), "xtheadfmemidx", true, &error_fatal);
++    qdev_realize(DEVICE(s->cpu), NULL, &error_fatal);
++
++    MemoryRegion *sram = ram("sram", 0x30040000, 1 * MiB);
++    s->cpu->env.itcm = tcm(sram, 0);
++    s->cpu->env.dtcm = tcm(sram, 128 * KiB);
++    ram("psram", 0x40000000, 8 * MiB);
++    ram("sysmap", 0x2ffff000, 4 * KiB);
++
++    clic = xt_clic_create(0x20800000, true, 1, 128, 3);
++    for (int i = 0; i < 128; i++) {
++        s->irq[i] = qdev_get_gpio_in(clic, i);
++    }
++    coret[0] = s->irq[3];
++    coret[1] = s->irq[7];
++    thead_clint_create(0x20000000, coret, 1, 4000000);       /* CORET at 4 MHz: the firmware divides 4000000 by its tick rate */
++
++    memory_region_init_io(&s->io, NULL, &io_ops, s, "d13x-io", IO_SIZE);
++    memory_region_add_subregion(get_system_memory(), IO_BASE, &s->io);
++
++    if (load_elf(m->kernel_filename, NULL, NULL, NULL, &s->entry, NULL, NULL, NULL, 0, EM_RISCV, 1, 0) < 0) {
++        error_report("nanocore: cannot load %s", m->kernel_filename);
++        exit(1);
++    }
++    memset(s->gpio_in, 0xff, sizeof(s->gpio_in));
++    s->power_on = timer_new_ns(QEMU_CLOCK_VIRTUAL, power_on_released, s);
++    timer_mod(s->power_on, 2 * NANOSECONDS_PER_SECOND);     /* the manual: long press to power on */
++    s->battery = 3400;
++    s->vblank = timer_new_ns(QEMU_CLOCK_VIRTUAL, de_vblank, s);
++    s->knobs = timer_new_ns(QEMU_CLOCK_VIRTUAL, knobs_step, s);
++    s->gpai = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpai_sample, s);
++    s->audio = timer_new_ns(QEMU_CLOCK_VIRTUAL, audio_period, s);
++    s->wdt = timer_new_ns(QEMU_CLOCK_VIRTUAL, wdt_expired, s);
++    s->link = pedal_link_new(s->link_path, 1, N_OUT, control, s);
++    pedal_link_screen(s->link, s->screen, sizeof(s->screen));
++    timer_mod(s->gpai, 0);
++    timer_mod(s->audio, 0);
++    s->nor.fd = -1;
++    s->nor.absent = absent(s, "flash");
++    memset(s->nor.mem, 0xff, FLASH_SIZE);
++    if (s->flash_path) {
++        ssize_t n;
++        s->nor.fd = open(s->flash_path, O_RDWR | O_CREAT, 0644);
++        if (s->nor.fd < 0 || (n = pread(s->nor.fd, s->nor.mem, FLASH_SIZE, 0)) < 0) {
++            error_report("nanocore: cannot open the flash file %s", s->flash_path);
++            exit(1);
++        }
++        if (n < FLASH_SIZE) {
++            nor_persist(&s->nor, 0, FLASH_SIZE);    /* a new or short file: the rest is erased, 0xff */
++        }
++    }
++    qemu_register_reset(nanocore_reset, s);
++}
++
++static char *get_link(Object *obj, Error **errp)
++{
++    return g_strdup(((NanoState *)obj)->link_path);
++}
++
++static void set_link(Object *obj, const char *v, Error **errp)
++{
++    ((NanoState *)obj)->link_path = g_strdup(v);
++}
++
++static char *get_absent(Object *obj, Error **errp)
++{
++    return g_strdup(((NanoState *)obj)->absent);
++}
++
++static void set_absent(Object *obj, const char *v, Error **errp)
++{
++    ((NanoState *)obj)->absent = g_strdup(v);
++}
++
++static bool get_trace(Object *obj, Error **errp)
++{
++    return ((NanoState *)obj)->trace;
++}
++
++static void set_trace(Object *obj, bool v, Error **errp)
++{
++    ((NanoState *)obj)->trace = v;
++}
++
++static char *get_flash(Object *obj, Error **errp)
++{
++    return g_strdup(((NanoState *)obj)->flash_path);
++}
++
++static void set_flash(Object *obj, const char *v, Error **errp)
++{
++    ((NanoState *)obj)->flash_path = g_strdup(v);
++}
++
++static void nanocore_class_init(ObjectClass *oc, void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    mc->desc = "LIVTRA NanoCore (ArtInChip D13x)";
++    mc->init = nanocore_init;
++    mc->default_cpu_type = RISCV_CPU_TYPE_NAME("e907fdp");
++    object_class_property_add_str(oc, "flash", get_flash, set_flash);
++    object_class_property_add_str(oc, "link", get_link, set_link);
++    object_class_property_add_bool(oc, "trace", get_trace, set_trace);
++    object_class_property_add_str(oc, "absent", get_absent, set_absent);
++}
++
++static const TypeInfo nanocore_type = {
++    .name = TYPE_NANOCORE_MACHINE,
++    .parent = TYPE_MACHINE,
++    .class_init = nanocore_class_init,
++    .instance_size = sizeof(NanoState),
++};
++
++static void nanocore_register(void)
++{
++    type_register_static(&nanocore_type);
++}
++
++type_init(nanocore_register)
+-- 
+2.53.0
+

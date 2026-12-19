@@ -1,0 +1,775 @@
+From 97161dc5c179dbc65e6c28ec3760c8cdfd9007f2 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 08:38:05 +0100
+Subject: [PATCH 3/7] hw/pi32v2: add the M-VAVE ANN BlackBox machine
+
+---
+ hw/pi32v2/Kconfig     |   5 +
+ hw/pi32v2/blackbox.c  | 731 ++++++++++++++++++++++++++++++++++++++++++
+ hw/pi32v2/meson.build |   1 +
+ 3 files changed, 737 insertions(+)
+ create mode 100644 hw/pi32v2/blackbox.c
+
+diff --git a/hw/pi32v2/Kconfig b/hw/pi32v2/Kconfig
+index ceb5a4a33f..20a77ed6f7 100644
+--- a/hw/pi32v2/Kconfig
++++ b/hw/pi32v2/Kconfig
+@@ -7,3 +7,8 @@ config PI32V2_TEST
+     select SSI
+     select SSI_M25P80
+     select CAN_SJA1000
++
++config BLACKBOX
++    bool
++    default y
++    depends on PI32V2
+diff --git a/hw/pi32v2/blackbox.c b/hw/pi32v2/blackbox.c
+new file mode 100644
+index 0000000000..de7c38f7cd
+--- /dev/null
++++ b/hw/pi32v2/blackbox.c
+@@ -0,0 +1,731 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* M-VAVE ANN BlackBox: JieLi AC791N (WL82) with a pin-strapped I2S codec on
++ * ALNK0, an ST7789 240x240 panel on SPI1, keys on GPIO and a SARADC ladder.
++ * -kernel is the flash as stored. Boots the app the way the SPL leaves it:
++ * XIP 0x02000000 = the app area decrypted, PC 0x02000120, r0 = the boot
++ * object at 0x01C7FE08 (FM-1 boot probe, pi32v2-isa). Registers come
++ * from the felucca BSP and the Disposition/Juice-Box board code, not a
++ * datasheet; blocks the firmware does not touch are plain storage, and an
++ * access outside every known block is logged as unimplemented. */
++#include "qemu/osdep.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "cpu.h"
++#include "exec/cpu-interrupt.h"
++#include "hw/core/boards.h"
++#include "hw/core/loader.h"
++#include "system/address-spaces.h"
++#include "system/reset.h"
++#include "system/runstate.h"
++#include "pedal-link.h"
++
++#define TYPE_BLACKBOX_MACHINE MACHINE_TYPE_NAME("blackbox")
++OBJECT_DECLARE_SIMPLE_TYPE(BlackBox, BLACKBOX_MACHINE)
++
++enum {
++    SRAM = 0x01c00000, SRAM_SIZE = 512 * KiB,
++    XIP = 0x02000000, FLASH_SIZE = 1 * MiB,
++    ENTRY = 0x02000120, BOOT_BLOCK = 0x01c7fe08, VECTORS = 0x01c7fe00,
++    CHIP_KEY = 0x980f, BOOT_TRIM = 0xf80a,
++    LSFR = 0x10000, HSFR = 0x40000, CORE = 0x01ee0000, BLOCK_SIZE = 0x20000,
++    IRQ_ALNK0 = 11, IRQ_SARADC = 24, IRQ_TIMER5 = 63, IRQ_SOFT0 = 120,
++    FRAMES = 128, TICKS_PER_FRAME = 544,     /* 24 MHz / 544 = 44117.6 Hz */
++    LCD_W = 240, LCD_H = 320, SHOWN_H = 240,
++};
++
++/* controls, in the host description's order (platform/host/blackbox) */
++enum { C_MASTER, C_BATTERY, C_HOME, C_FX, C_AMP, C_MOD, C_LEFT, C_RIGHT,
++       C_PUSH, C_DLY, C_REV, C_CAB, C_ENCODER };
++
++typedef struct Timer {
++    uint32_t con, cnt, prd;
++    int64_t start;               /* virtual ns at which cnt was valid */
++    QEMUTimer *t;
++    int irq;
++} Timer;
++
++struct BlackBox {
++    MachineState parent;
++    char *link_path;
++    CPUState *cpu;
++    MemoryRegion sram, flash, sfr[3];
++    uint8_t reg[3][BLOCK_SIZE];      /* LSFR, HSFR, CORE storage */
++    uint64_t pending[2];             /* interrupt sources 0..127 */
++    Timer timer[2];                  /* TIMER4, TIMER5 */
++    /* ALNK0 + codec */
++    QEMUTimer *codec;
++    int64_t codec_start;
++    uint64_t codec_blocks;
++    unsigned half;
++    uint32_t late;
++    PedalLink *link;
++    /* SARADC, GPIO inputs */
++    uint16_t adc[16];
++    uint32_t pin_low[8], pin_high[8];  /* pins driven from outside */
++    int encoder_todo;
++    unsigned encoder_phase;
++    QEMUTimer *encoder;
++    /* P33 serial bus */
++    uint8_t p33[0x800], p33_byte[3];
++    unsigned p33_n;
++    QEMUTimer *wdt;
++    /* SPI0 NOR and SPI1 ST7789 */
++    uint8_t *nor, nor_cmd;
++    unsigned nor_n;
++    uint32_t nor_addr, app_base;
++    uint8_t lcd_cmd, lcd_arg[4];
++    unsigned lcd_n, lcd_x, lcd_y, lcd_x0, lcd_x1, lcd_y0, lcd_y1;
++    uint16_t lcd[LCD_H][LCD_W];
++};
++
++static uint32_t rd(BlackBox *s, int b, hwaddr a) { return ldl_le_p(&s->reg[b][a]); }
++static void wr(BlackBox *s, int b, hwaddr a, uint32_t v) { stl_le_p(&s->reg[b][a], v); }
++
++/* interrupt controller: ICFG nibble per source, bit 0 enable, bits 3:1 priority */
++
++static int bb_pending_irq(void *opaque)
++{
++    BlackBox *s = opaque;
++    int best = -1;
++    unsigned best_prio = 0;
++
++    for (int n = 0; n < 128; n++) {
++        unsigned cfg = extract32(rd(s, 2, 0xf100 + 4 * (n >> 3)), (n & 7) * 4, 4);
++
++        if ((s->pending[n >> 6] >> (n & 63) & 1) && (cfg & 1) &&
++            (best < 0 || (cfg >> 1) > best_prio)) {
++            best = n;
++            best_prio = cfg >> 1;
++        }
++    }
++    return best;
++}
++
++static void bb_irq_update(BlackBox *s)
++{
++    if (bb_pending_irq(s) >= 0) {
++        cpu_interrupt(s->cpu, CPU_INTERRUPT_HARD);
++    } else {
++        cpu_reset_interrupt(s->cpu, CPU_INTERRUPT_HARD);
++    }
++}
++
++static void bb_irq(BlackBox *s, int n, bool level)
++{
++    s->pending[n >> 6] = deposit64(s->pending[n >> 6], n & 63, 1, level);
++    bb_irq_update(s);
++}
++
++/* TIMER4/5: CON [1:0] mode, [7:4] prescaler, bit 14 clear pending (write),
++ * bit 15 pending; counts the 24 MHz crystal up to PRD, then pends and wraps */
++
++static const unsigned prescale[16] = { 1, 4, 16, 64, 2, 8, 32, 128, 256, 1024,
++                                       4096, 16384, 512, 2048, 8192, 32768 };
++
++static uint32_t jl_timer_count(Timer *t)
++{
++    uint64_t n = t->cnt;
++
++    if (t->con & 3) {
++        n += muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - t->start, 24,
++                      1000 * prescale[(t->con >> 4) & 15]);
++    }
++    return t->prd && t->prd != UINT32_MAX ? n % t->prd : n;
++}
++
++static void jl_timer_arm(Timer *t)
++{
++    timer_del(t->t);
++    if ((t->con & 3) && t->irq >= 0 && t->prd && t->prd != UINT32_MAX) {
++        uint64_t left = t->prd - jl_timer_count(t);
++
++        timer_mod(t->t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  muldiv64(left, 1000 * prescale[(t->con >> 4) & 15], 24) + 1);
++    }
++}
++
++static void t5_expired(void *opaque)
++{
++    BlackBox *s = opaque;
++    Timer *t = &s->timer[1];
++
++    t->con |= 1 << 15;
++    bb_irq(s, t->irq, true);
++    jl_timer_arm(t);
++}
++
++static void jl_timer_write(BlackBox *s, Timer *t, hwaddr a, uint32_t v)
++{
++    t->cnt = jl_timer_count(t);
++    t->start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (a == 0) {
++        if (v & (1 << 14)) {
++            t->con &= ~(1 << 15);
++            if (t->irq >= 0) {
++                bb_irq(s, t->irq, false);
++            }
++        }
++        t->con = (t->con & (1 << 15)) | (v & 0x3fff);
++    } else if (a == 4) {
++        t->cnt = v;
++    } else {
++        t->prd = v;
++    }
++    jl_timer_arm(t);
++}
++
++/* ALNK0 + DMA: CON0 bit 11 runs, CON1 a nibble per channel (bit 0 on),
++ * CON2 bits 7:4 half done per channel, writing bit n clears pend n+4.
++ * Each half of LEN words goes out and in every 128 frames; the halves
++ * alternate. The codec clock runs from power-on, so the host gets a block
++ * every 128 frames whether or not the firmware plays. */
++
++static int64_t codec_deadline(BlackBox *s)
++{
++    return s->codec_start +
++           muldiv64((s->codec_blocks + 1) * FRAMES * TICKS_PER_FRAME, 1000, 24);
++}
++
++static void codec_restart(BlackBox *s)
++{
++    s->codec_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->codec_blocks = 0;
++    timer_mod(s->codec, codec_deadline(s));
++}
++
++static void codec_block(void *opaque)
++{
++    BlackBox *s = opaque;
++    uint32_t con0 = lduw_le_p(&s->reg[0][0x2e00]), con1 = rd(s, 0, 0x2e04);
++    uint32_t len = lduw_le_p(&s->reg[0][0x2e20]);
++    uint8_t *con2 = &s->reg[0][0x2e08];
++    int32_t out[FRAMES * 2] = { 0 }, in[FRAMES];
++    uint32_t words[FRAMES * 2];
++
++    if ((con0 & 0x800) && len == FRAMES * 2) {
++        hwaddr tx = rd(s, 0, 0x2e10) + s->half * len * 4;
++        hwaddr rx = rd(s, 0, 0x2e14) + s->half * len * 4;
++
++        address_space_read(&address_space_memory, tx, MEMTXATTRS_UNSPECIFIED,
++                           words, sizeof words);
++        for (int i = 0; i < FRAMES * 2; i++) {
++            out[i] = (int32_t)(le32_to_cpu(words[i]) << 8); /* 24-bit right-justified */
++        }
++        pedal_link_exchange(s->link, out, in, FRAMES, s->late);
++        for (int i = 0; i < FRAMES; i++) {
++            words[2 * i] = cpu_to_le32(((uint32_t)in[i] >> 8) & 0xffffff); /* guitar on RX left */
++            words[2 * i + 1] = 0;
++        }
++        address_space_write(&address_space_memory, rx, MEMTXATTRS_UNSPECIFIED,
++                            words, sizeof words);
++        for (int ch = 0; ch < 4; ch++) {
++            if (con1 >> (4 * ch) & 1) {
++                s->late += !!(*con2 & (0x10 << ch)); /* the last half was never taken */
++                *con2 |= 0x10 << ch;
++            }
++        }
++        s->half ^= 1;
++        bb_irq(s, IRQ_ALNK0, *con2 & 0xf0);
++    } else {
++        pedal_link_exchange(s->link, out, in, FRAMES, s->late);
++    }
++    s->codec_blocks++;
++    timer_mod(s->codec, codec_deadline(s));
++}
++
++static void alnk_write(BlackBox *s, hwaddr a, uint64_t v, unsigned size)
++{
++    uint32_t was = lduw_le_p(&s->reg[0][0x2e00]);
++
++    if (a == 0x2e08) {
++        s->reg[0][a] &= ~((v & 0xf) << 4);
++        bb_irq(s, IRQ_ALNK0, s->reg[0][a] & 0xf0);
++        return;
++    }
++    stn_le_p(&s->reg[0][a], size, v);
++    if (a == 0x2e00 && (v & 0x800) && !(was & 0x800)) {
++        s->half = 0;     /* the DMA starts on the first half, a block from now */
++        codec_restart(s);
++    }
++}
++
++/* SARADC: CON bit 4 on, bit 5 interrupt, bit 6 start (or clear pending),
++ * bit 7 done, [11:8] channel; conversions finish at once */
++
++static void adc_write(BlackBox *s, uint32_t v)
++{
++    uint32_t done = rd(s, 0, 0x3100) & 0x80;
++
++    if (v & 0x40) {
++        done = 0;
++    }
++    if ((v & 0x50) == 0x50) {
++        done = 0x80;
++        wr(s, 0, 0x3104, s->adc[(v >> 8) & 15]);
++    }
++    wr(s, 0, 0x3100, (v & ~0xc0) | done);
++    bb_irq(s, IRQ_SARADC, (v & 0x20) && done);
++}
++
++/* GPIO 0x50000 + 0x40 * port: OUT, IN, DIR (1 in), DIE, PU, PD */
++
++static uint32_t gpio_in(BlackBox *s, unsigned p)
++{
++    hwaddr b = 0x10000 + p * 0x40;
++    uint32_t dir = rd(s, 1, b + 8);
++    uint32_t level = (rd(s, 1, b + 0x10) | s->pin_high[p]) & ~s->pin_low[p];
++
++    return (rd(s, 1, b) & ~dir) | (level & dir);
++}
++
++static bool pin_out(BlackBox *s, unsigned p, unsigned n)
++{
++    return rd(s, 1, 0x10000 + p * 0x40) >> n & 1;
++}
++
++/* the encoder (PC0, PC1) steps one quadrature phase a millisecond, four per
++ * detent, PC0 leading clockwise */
++
++static void encoder_step(void *opaque)
++{
++    BlackBox *s = opaque;
++    static const uint8_t gray[4] = { 0, 1, 3, 2 };
++
++    if (!s->encoder_todo) {
++        return;
++    }
++    s->encoder_phase = (s->encoder_phase + (s->encoder_todo > 0 ? 1 : 3)) & 3;
++    s->encoder_todo += s->encoder_todo > 0 ? -1 : 1;
++    s->pin_high[2] = (s->pin_high[2] & ~3) | gray[s->encoder_phase];
++    s->pin_low[2] = (s->pin_low[2] & ~3) | (3 & ~gray[s->encoder_phase]);
++    timer_mod(s->encoder, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++}
++
++static void bb_control(void *opaque, unsigned id, int32_t v)
++{
++    BlackBox *s = opaque;
++    /* port, pin; a key pulls its pin low */
++    static const uint8_t key[][2] = {
++        [C_HOME] = { 0, 1 }, [C_FX] = { 0, 0 }, [C_AMP] = { 7, 9 }, [C_MOD] = { 7, 8 },
++        [C_LEFT] = { 0, 3 }, [C_RIGHT] = { 0, 2 }, [C_PUSH] = { 7, 6 },
++    };
++    /* DLY, REV, CAB share PC10 (channel 9) through a resistor ladder */
++    static const uint16_t ladder[] = { 700, 820, 550 };
++
++    if (id == C_MASTER || id == C_BATTERY) {
++        s->adc[id == C_MASTER ? 2 : 8] = MIN(MAX(v, 0), 1023);
++    } else if (id >= C_HOME && id <= C_PUSH) {
++        s->pin_low[key[id][0]] = deposit32(s->pin_low[key[id][0]], key[id][1], 1, v != 0);
++    } else if (id >= C_DLY && id <= C_CAB) {
++        s->adc[9] = v ? ladder[id - C_DLY] : 1023;
++    } else if (id == C_ENCODER) {
++        s->encoder_todo += 4 * v;
++        if (!timer_pending(s->encoder)) {
++            encoder_step(s);
++        }
++    }
++}
++
++/* P33 power domain, a serial byte bus: CON bit 0 select, bit 8 RTC bank,
++ * bit 4 send DAT, bit 1 busy; three bytes an access: op<<5 | addr[9:8]
++ * (bit 7 read), addr[7:0], data; ops write, or, and, xor.
++ * 0x80 WDT_CON: [3:0] 2^(n-10) s, bit 4 on, bit 6 feed; 0xA0 bit 4 reset. */
++
++static void wdt_expired(void *opaque)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "blackbox: watchdog reset\n");
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static void p33_apply(BlackBox *s, unsigned a, uint8_t v)
++{
++    if (a == 0x80) {
++        if ((v & 0x10) && ((v & 0x40) || !(s->p33[a] & 0x10))) {
++            timer_mod(s->wdt, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (NANOSECONDS_PER_SECOND << (v & 15)) / 1024);
++        } else if (!(v & 0x10)) {
++            timer_del(s->wdt);
++        }
++        v &= ~0x40;
++    } else if (a == 0xa0 && (v & 0x10)) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++    s->p33[a] = v;
++}
++
++static void p33_write(BlackBox *s, uint32_t v)
++{
++    if (!(v & 1)) {
++        s->p33_n = 0;
++    }
++    if (v & 0x10) {
++        uint8_t b = rd(s, 0, 0x3e0c);
++        unsigned n = MIN(s->p33_n, 2);
++
++        s->p33_n = n + 1;
++        s->p33_byte[n] = b;
++        if (n == 2) {
++            unsigned a = ((s->p33_byte[0] & 3) << 8 | s->p33_byte[1]) | (v & 0x100 ? 0x400 : 0);
++            uint8_t old = s->p33[a];
++
++            switch (s->p33_byte[0] & 0x80 ? 4 : (s->p33_byte[0] >> 5) & 3) {
++            case 0: p33_apply(s, a, b); break;
++            case 1: p33_apply(s, a, old | b); break;
++            case 2: p33_apply(s, a, old & b); break;
++            case 3: p33_apply(s, a, old ^ b); break;
++            default: wr(s, 0, 0x3e0c, old);
++            }
++        }
++    }
++    wr(s, 0, 0x3e08, v & ~0x12);   /* the transfer is done at once */
++}
++
++/* SPI0 with the SFC off reaches the NOR as stored: its JEDEC ID (EB6014,
++ * the V17 unit's), status, read, fast read, program and erase; CS is PD0 */
++
++static uint8_t nor_byte(BlackBox *s, uint8_t b)
++{
++    static const uint8_t id[3] = { 0xeb, 0x60, 0x14 };
++    unsigned n = s->nor_n++;
++    uint8_t c = s->nor_cmd;
++
++    if (!n) {
++        s->nor_cmd = b;
++        return 0xff;
++    }
++    if (c == 0x9f) {
++        return n <= 3 ? id[n - 1] : 0xff;
++    }
++    if (c == 0x05) {
++        return 0;
++    }
++    if (n <= 3) {
++        s->nor_addr = (s->nor_addr << 8 | b) & (FLASH_SIZE - 1);
++        if (n == 3 && (c == 0x20 || c == 0xd8)) {
++            uint32_t size = c == 0x20 ? 4 * KiB : 64 * KiB;
++
++            memset(s->nor + (s->nor_addr & -size), 0xff, size);
++        }
++        return 0xff;
++    }
++    if (c == 0x0b && n == 4) {
++        return 0xff;
++    }
++    if (c == 0x02) {
++        s->nor[s->nor_addr] &= b;
++    } else if (c != 0x03 && c != 0x0b) {
++        return 0xff;
++    }
++    b = s->nor[s->nor_addr];
++    s->nor_addr = (s->nor_addr + 1) & (FLASH_SIZE - 1);
++    return b;
++}
++
++/* ST7789 on SPI1: D/C PB5 (1 data), CS PB1 low; RGB565 high byte first.
++ * INVON is the panel's normal state (IPS); the screen is the RAM as written. */
++
++static uint8_t lcd_byte(BlackBox *s, uint8_t b)
++{
++    if (pin_out(s, 1, 1)) {
++        return 0xff;
++    }
++    if (!pin_out(s, 1, 5)) {
++        s->lcd_cmd = b;
++        s->lcd_n = 0;
++        if (b == 0x2c) {
++            s->lcd_x = s->lcd_x0;
++            s->lcd_y = s->lcd_y0;
++        }
++        return 0xff;
++    }
++    if (s->lcd_cmd == 0x2a || s->lcd_cmd == 0x2b) {
++        if (s->lcd_n < 4) {
++            s->lcd_arg[s->lcd_n++] = b;
++        }
++        if (s->lcd_n == 4) {
++            unsigned lo = s->lcd_arg[0] << 8 | s->lcd_arg[1];
++            unsigned hi = s->lcd_arg[2] << 8 | s->lcd_arg[3];
++
++            if (s->lcd_cmd == 0x2a) {
++                s->lcd_x0 = MIN(lo, LCD_W - 1);
++                s->lcd_x1 = MIN(hi, LCD_W - 1);
++            } else {
++                s->lcd_y0 = MIN(lo, LCD_H - 1);
++                s->lcd_y1 = MIN(hi, LCD_H - 1);
++            }
++        }
++    } else if (s->lcd_cmd == 0x2c || s->lcd_cmd == 0x3c) {
++        if (!(s->lcd_n++ & 1)) {
++            s->lcd_arg[0] = b;
++            return 0xff;
++        }
++        s->lcd[s->lcd_y][s->lcd_x] = s->lcd_arg[0] << 8 | b;
++        if (++s->lcd_x > s->lcd_x1) {
++            s->lcd_x = s->lcd_x0;
++            if (++s->lcd_y > s->lcd_y1) {
++                s->lcd_y = s->lcd_y0;
++            }
++        }
++    }
++    return 0xff;
++}
++
++/* SPI0/SPI1: CON bit 15 done, bit 12 receive; BUF one byte; DMA ADR, CNT
++ * starts it. SPI0 is the NOR, SPI1 the panel (transmit only). */
++
++static void spi_write(BlackBox *s, hwaddr a, uint32_t v)
++{
++    hwaddr base = a & ~0xff;
++    uint8_t (*dev)(BlackBox *, uint8_t) = base == 0x1c00 ? nor_byte : lcd_byte;
++
++    wr(s, 0, a, v);
++    if ((a & 0xff) == 0x08) {
++        wr(s, 0, a, dev(s, v));
++    } else if ((a & 0xff) == 0x10) {
++        g_autofree uint8_t *buf = g_malloc(v);
++        hwaddr at = rd(s, 0, base + 0x0c);
++        bool rx = rd(s, 0, base) & 0x1000;
++
++        if (!rx) {
++            address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, buf, v);
++        }
++        for (uint32_t i = 0; i < v; i++) {
++            buf[i] = dev(s, rx ? 0xff : buf[i]);
++        }
++        if (rx) {
++            address_space_write(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, buf, v);
++        }
++    }
++}
++
++/* register blocks */
++
++static const hwaddr block_base[3] = { LSFR, HSFR, CORE };
++
++static bool known(int b, hwaddr a)
++{
++    static const struct { int b; hwaddr lo, hi; } blocks[] = {
++        { 0, 0x0000, 0x0200 }, { 0, 0x0800, 0x0a00 },   /* clocks, power; TIMER4/5 */
++        { 0, 0x1800, 0x1a00 }, { 0, 0x1c00, 0x1e00 },   /* USB0, WLA; SPI0, SPI1 */
++        { 0, 0x2e00, 0x2f00 }, { 0, 0x3100, 0x3200 },   /* ALNK0; SARADC */
++        { 0, 0x3e00, 0x3f00 }, { 1, 0x0200, 0x0400 },   /* P33; SFC, SFCENC */
++        { 1, 0x10000, 0x11100 },                        /* GPIO, IOMAP */
++        { 2, 0xe000, 0xe400 }, { 2, 0xf000, 0xf400 },   /* corex2; interrupt controller */
++    };
++
++    for (size_t i = 0; i < ARRAY_SIZE(blocks); i++) {
++        if (blocks[i].b == b && a >= blocks[i].lo && a < blocks[i].hi) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool is_timer(int b, hwaddr a)
++{
++    return b == 0 && (a & ~0x1ff) == 0x0800 && (a & 0xff) < 12;
++}
++
++static uint64_t sfr_read(BlackBox *s, int b, hwaddr a, unsigned size)
++{
++    if (!known(b, a)) {
++        qemu_log_mask(LOG_UNIMP, "blackbox: read 0x%" HWADDR_PRIx " pc 0x%08x\n",
++                      block_base[b] + a, cpu_env(s->cpu)->pc);
++    }
++    if (is_timer(b, a)) {
++        Timer *t = &s->timer[(a >> 8) & 1];
++
++        return (a & 0xff) == 0 ? t->con : (a & 0xff) == 4 ? jl_timer_count(t) : t->prd;
++    }
++    if (b == 0 && (a == 0x1804 || a == 0x1c00 || a == 0x1d00)) {
++        return rd(s, 0, a) | 0x8000;    /* USB SIE access, SPI0/1 transfers: done at once */
++    }
++    if (b == 1 && a >= 0x10000 && a < 0x10200 && (a & 0x3f) == 4) {
++        return gpio_in(s, (a - 0x10000) >> 6);
++    }
++    if (b == 2 && a == 0xe008) {
++        return rd(s, 2, a) | 0x4000;    /* cache idle */
++    }
++    if (b == 2 && a >= 0xf180 && a < 0xf190) {
++        return extract64(s->pending[(a - 0xf180) >> 3], (a & 4) * 8, 32);
++    }
++    return ldn_le_p(&s->reg[b][a], size);
++}
++
++static void sfr_write(BlackBox *s, int b, hwaddr a, uint64_t v, unsigned size)
++{
++    if (!known(b, a)) {
++        qemu_log_mask(LOG_UNIMP, "blackbox: write 0x%" HWADDR_PRIx " = 0x%" PRIx64
++                      " pc 0x%08x\n", block_base[b] + a, v, cpu_env(s->cpu)->pc);
++    }
++    if (is_timer(b, a)) {
++        jl_timer_write(s, &s->timer[(a >> 8) & 1], a & 0xff, v);
++        return;
++    } else if (b == 0 && a >= 0x2e00 && a < 0x2f00) {
++        alnk_write(s, a, v, size);
++        return;
++    } else if (b == 0 && a == 0x3100) {
++        adc_write(s, v);
++        return;
++    } else if (b == 0 && a == 0x3e08) {
++        p33_write(s, v);
++        return;
++    } else if (b == 0 && (a & ~0x1ff) == 0x1c00 && (a & 0xff) < 0x14) {
++        spi_write(s, a, v);
++        return;
++    } else if (b == 0 && a == 0 && (v & 0x10)) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    } else if (b == 1 && a == 0x100c0 && (v & 1)) {
++        s->nor_n = 0;                    /* flash CS high */
++    } else if (b == 2 && a == 0xe240 && v == 0xe7) {
++        v = rd(s, 2, a) ^ 1;             /* 0xE7 toggles the debug write unlock */
++    } else if (b == 2 && (a == 0xf1a0 || a == 0xf1a4)) {
++        uint64_t soft = (v & 0xff) << (IRQ_SOFT0 - 64);
++
++        s->pending[1] = a == 0xf1a0 ? s->pending[1] | soft : s->pending[1] & ~soft;
++    }
++    stn_le_p(&s->reg[b][a], size, v);
++    if (b == 2 && a >= 0xf100 && a < 0xf1a8) {
++        bb_irq_update(s);
++    }
++}
++
++#define BLOCK_OPS(n)                                                         \
++static uint64_t sfr_read##n(void *o, hwaddr a, unsigned size)               \
++{ return sfr_read(o, n, a, size); }                                          \
++static void sfr_write##n(void *o, hwaddr a, uint64_t v, unsigned size)      \
++{ sfr_write(o, n, a, v, size); }                                             \
++static const MemoryRegionOps sfr_ops##n = {                                  \
++    .read = sfr_read##n, .write = sfr_write##n,                              \
++    .endianness = DEVICE_LITTLE_ENDIAN,                                      \
++    .valid = { .min_access_size = 1, .max_access_size = 4 },                 \
++};
++BLOCK_OPS(0)
++BLOCK_OPS(1)
++BLOCK_OPS(2)
++static const MemoryRegionOps *const sfr_ops[3] = { &sfr_ops0, &sfr_ops1, &sfr_ops2 };
++
++/* JieLi ENC: XOR with a CRC-16/CCITT register stepped per byte */
++static void jl_enc(uint8_t *p, size_t n, uint16_t key)
++{
++    for (size_t i = 0; i < n; i++) {
++        p[i] ^= key;
++        key = key << 1 ^ (key & 0x8000 ? 0x1021 : 0);
++    }
++}
++
++static void bb_reset(void *opaque)
++{
++    BlackBox *s = opaque;
++
++    cpu_reset(s->cpu);
++    cpu_set_pc(s->cpu, ENTRY);
++    cpu_env(s->cpu)->regs[0] = BOOT_BLOCK;
++    {
++        /* the SPL's boot object: its header copy, app base, XIP, key and trim */
++        uint32_t obj[14] = { BOOT_BLOCK + 24, s->app_base, XIP, BOOT_TRIM << 16 | CHIP_KEY, ~0u, ~0u };
++
++        memcpy(&obj[6], s->nor, 32);
++        jl_enc((uint8_t *)&obj[6], 32, 0xffff);
++        address_space_write(&address_space_memory, BOOT_BLOCK, MEMTXATTRS_UNSPECIFIED, obj, sizeof obj);
++    }
++    memset(s->reg, 0, sizeof s->reg);
++    memset(s->pending, 0, sizeof s->pending);
++    for (int i = 0; i < 2; i++) {
++        s->timer[i].con = s->timer[i].cnt = s->timer[i].prd = 0;
++        timer_del(s->timer[i].t);
++    }
++    s->p33_n = s->nor_n = 0;
++    timer_del(s->wdt);
++    codec_restart(s);
++}
++
++static void bb_init(MachineState *machine)
++{
++    BlackBox *s = BLACKBOX_MACHINE(machine);
++    PI32V2CPU *cpu;
++    uint8_t head[160], *xip;
++
++    s->nor = g_malloc(FLASH_SIZE);
++    memset(s->nor, 0xff, FLASH_SIZE);
++    if (!machine->kernel_filename || load_image_size(machine->kernel_filename, s->nor, FLASH_SIZE) < 0x1000) {
++        error_report("blackbox: -kernel takes the flash image (blackbox/fwsc.py)");
++        exit(1);
++    }
++    memcpy(head, s->nor, sizeof head);
++    for (int o = 0; o < sizeof head; o += 32) {
++        jl_enc(head + o, 32, 0xffff);
++        if (o && !memcmp(head + o + 16, "app_dir_head", 12)) {
++            s->app_base = ldl_le_p(head + o + 4) & (FLASH_SIZE - 1);
++        }
++    }
++    if (!s->app_base) {
++        error_report("blackbox: no app_dir_head in the flash header");
++        exit(1);
++    }
++    memory_region_init_ram(&s->sram, NULL, "blackbox.sram", SRAM_SIZE, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), SRAM, &s->sram);
++    memory_region_init_rom(&s->flash, NULL, "blackbox.xip", FLASH_SIZE - s->app_base, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), XIP, &s->flash);
++    xip = memory_region_get_ram_ptr(&s->flash);
++    memcpy(xip, s->nor + s->app_base, FLASH_SIZE - s->app_base);
++    for (uint32_t o = 0; o < FLASH_SIZE - s->app_base; o += 32) {
++        jl_enc(xip + o, 32, CHIP_KEY ^ (o >> 2));    /* SFCENC, from the area's start */
++    }
++    for (int b = 0; b < 3; b++) {
++        memory_region_init_io(&s->sfr[b], NULL, sfr_ops[b], s, "blackbox.sfr", BLOCK_SIZE);
++        memory_region_add_subregion(get_system_memory(), block_base[b], &s->sfr[b]);
++    }
++
++    s->cpu = cpu_create(machine->cpu_type);
++    cpu = PI32V2_CPU(s->cpu);
++    cpu->pending_irq = bb_pending_irq;
++    cpu->irq_opaque = s;
++    cpu->vector_base = VECTORS;
++    s->timer[0].irq = -1;
++    s->timer[1].irq = IRQ_TIMER5;
++    s->timer[1].t = timer_new_ns(QEMU_CLOCK_VIRTUAL, t5_expired, s);
++    s->timer[0].t = timer_new_ns(QEMU_CLOCK_VIRTUAL, t5_expired, s);
++    s->codec = timer_new_ns(QEMU_CLOCK_VIRTUAL, codec_block, s);
++    s->encoder = timer_new_ns(QEMU_CLOCK_VIRTUAL, encoder_step, s);
++    s->wdt = timer_new_ns(QEMU_CLOCK_VIRTUAL, wdt_expired, s);
++    s->adc[2] = 1023;   /* MASTER full up */
++    s->adc[8] = 620;    /* battery: half of 4.0 V */
++    s->adc[9] = 1023;   /* no ladder key */
++    s->pin_low[2] = 3;  /* the encoder rests at 00 */
++    s->link = pedal_link_new(s->link_path, 1, 2, bb_control, s);
++    pedal_link_screen(s->link, s->lcd, sizeof(uint16_t) * LCD_W * SHOWN_H);
++    qemu_register_reset(bb_reset, s);
++}
++
++static char *bb_get_link(Object *o, Error **e) { return g_strdup(BLACKBOX_MACHINE(o)->link_path); }
++static void bb_set_link(Object *o, const char *v, Error **e) { BLACKBOX_MACHINE(o)->link_path = g_strdup(v); }
++
++static void bb_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    mc->desc = "M-VAVE ANN BlackBox (JieLi AC791N)";
++    mc->init = bb_init;
++    mc->default_cpu_type = TYPE_PI32V2_R3_CPU;
++    mc->max_cpus = 1;
++    mc->no_floppy = mc->no_cdrom = mc->no_parallel = true;
++    object_class_property_add_str(oc, "link", bb_get_link, bb_set_link);
++}
++
++static const TypeInfo bb_type = {
++    .name = TYPE_BLACKBOX_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(BlackBox),
++    .class_init = bb_class_init,
++};
++
++static void bb_register(void)
++{
++    type_register_static(&bb_type);
++}
++type_init(bb_register)
+diff --git a/hw/pi32v2/meson.build b/hw/pi32v2/meson.build
+index 8fc8277fda..0e902c5742 100644
+--- a/hw/pi32v2/meson.build
++++ b/hw/pi32v2/meson.build
+@@ -7,4 +7,5 @@ pi32v2_hw_ss.add(when: 'CONFIG_PI32V2_TEST',
+                                 'wl83-spitz.c', 'wl83-spi1.c', 'wl83-spi2.c',
+                                 'wl83-nor.c', 'wl83-can.c', 'wl83-dma2d.c',
+                                 'wl83-gpu.c', 'wl83-gpcnt.c'))
++pi32v2_hw_ss.add(when: 'CONFIG_BLACKBOX', if_true: files('blackbox.c', 'pedal-link.c'))
+ hw_arch += {'pi32v2': pi32v2_hw_ss}
+-- 
+2.53.0
+

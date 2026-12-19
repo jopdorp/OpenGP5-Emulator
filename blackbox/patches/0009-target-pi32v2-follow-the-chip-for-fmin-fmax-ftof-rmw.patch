@@ -1,0 +1,171 @@
+From a08b188ef4d71b5754595fb22f6ec11c90901194 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 13:08:08 +0100
+Subject: [PATCH 9/9] target/pi32v2: follow the chip for fmin, fmax, ftof, rmw
+ shifts, rep and pop.srmask
+
+As recorded on the FM-1 in pi32v2-isa hw/: fmin and fmax set the compare flags and pick a number over NaN, ftof keeps a quiet NaN, a register shift count uses its low 8 bits, one rep runs at most 32 times, and pop.srmask decodes.
+---
+ target/pi32v2/cpu.c       | 32 ++++++++++++++++++++++++++++----
+ target/pi32v2/decode.c    |  6 +++---
+ target/pi32v2/helper.h    |  1 +
+ target/pi32v2/translate.c | 18 +++++++++++++++---
+ 4 files changed, 47 insertions(+), 10 deletions(-)
+
+diff --git a/target/pi32v2/cpu.c b/target/pi32v2/cpu.c
+index 96e97f3dd7..691cb5ae41 100644
+--- a/target/pi32v2/cpu.c
++++ b/target/pi32v2/cpu.c
+@@ -167,6 +167,9 @@ uint32_t HELPER(pi32v2_fp32)(uint32_t op, uint32_t left, uint32_t right)
+     case PI32V2_FTOU_TRUNC:
+         return left >> 31 ? 0 : float32_to_uint32_round_to_zero(left, &status);
+     case PI32V2_FTOF_TRUNC:
++        if (float32_is_any_nan(left)) {
++            return (left & 0x80000000) | 0x7fc00000;
++        }
+         set_float_rounding_mode(float_round_to_zero, &status);
+         result = float32_round_to_int(left, &status);
+         break;
+@@ -183,17 +186,38 @@ uint32_t HELPER(pi32v2_fp32)(uint32_t op, uint32_t left, uint32_t right)
+         result = float32_div(left, right, &status);
+         break;
+     case PI32V2_FMIN:
+-        result = float32_minnum(left, right, &status);
+-        break;
+     case PI32V2_FMAX:
+-        result = float32_maxnum(left, right, &status);
+-        break;
++        /* a number beats NaN, two NaNs give right as it is, -0 < +0 */
++        if (float32_is_any_nan(left) || float32_is_any_nan(right)) {
++            return float32_is_any_nan(right) && !float32_is_any_nan(left) ? left : right;
++        }
++        switch (float32_compare(left, right, &status)) {
++        case float_relation_less:
++            return op == PI32V2_FMIN ? left : right;
++        case float_relation_greater:
++            return op == PI32V2_FMIN ? right : left;
++        default:
++            return op == PI32V2_FMIN ? (left | right) : (left & right);
++        }
+     default:
+         g_assert_not_reached();
+     }
+     return float32_is_any_nan(result) ? 0x7f800001 : result;
+ }
+ 
++uint32_t HELPER(pi32v2_fcmp_flags)(uint32_t left, uint32_t right)
++{
++    float_status status = { 0 };
++    static const uint32_t flags[] = {
++        [float_relation_less + 1] = PI32V2_FLAG_N,
++        [float_relation_equal + 1] = PI32V2_FLAG_Z | PI32V2_FLAG_C,
++        [float_relation_greater + 1] = PI32V2_FLAG_C,
++        [float_relation_unordered + 1] = PI32V2_FLAG_C | PI32V2_FLAG_V,
++    };
++
++    return flags[float32_compare_quiet(left, right, &status) + 1];
++}
++
+ uint32_t HELPER(pi32v2_fp32_branch)(uint32_t op, uint32_t left,
+                                   uint32_t right)
+ {
+diff --git a/target/pi32v2/decode.c b/target/pi32v2/decode.c
+index 49b5fa1bb8..9bb5fb4935 100644
+--- a/target/pi32v2/decode.c
++++ b/target/pi32v2/decode.c
+@@ -2333,7 +2333,7 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+ 
+ static bool pair_second(uint16_t word)
+ {
+-    switch (pi32v2_decode(&word).op) {
++    switch (pi32v2_decode((uint16_t[3]){ word }).op) {
+     case PI32V2_LD_W: case PI32V2_ST_W: case PI32V2_LD_HU: case PI32V2_ST_H:
+     case PI32V2_LD_BU: case PI32V2_ST_B: case PI32V2_LD_W_SP: case PI32V2_ST_W_SP:
+     case PI32V2_LD_W_POST: case PI32V2_ST_W_POST: case PI32V2_LD_HU_POST:
+@@ -2445,8 +2445,8 @@ static PI32V2Insn decode_family(const uint16_t *words)
+         insn.rd = first & 15;
+         insn.imm = words[1];
+         insn.extra = first & 0x10;
+-    } else if (first == 0xe958) {
+-        insn.op = PI32V2_PUSH_SPECIAL; /* push.srmask */
++    } else if (first == 0xe958 || first == 0xe950) {
++        insn.op = first & 8 ? PI32V2_PUSH_SPECIAL : PI32V2_POP_SPECIAL; /* push.srmask, pop.srmask */
+         insn.extra = words[1];
+     }
+     return insn;
+diff --git a/target/pi32v2/helper.h b/target/pi32v2/helper.h
+index 7dc1aa4d89..84ae7363a6 100644
+--- a/target/pi32v2/helper.h
++++ b/target/pi32v2/helper.h
+@@ -7,5 +7,6 @@ DEF_HELPER_1(pi32v2_lockclr, void, env)
+ DEF_HELPER_1(pi32v2_idle, void, env)
+ DEF_HELPER_FLAGS_3(pi32v2_shift_round, TCG_CALL_NO_RWG_SE, i64, i32, i32, i32)
+ DEF_HELPER_FLAGS_3(pi32v2_fp32, TCG_CALL_NO_SIDE_EFFECTS, i32, i32, i32, i32)
++DEF_HELPER_FLAGS_2(pi32v2_fcmp_flags, TCG_CALL_NO_RWG_SE, i32, i32, i32)
+ DEF_HELPER_FLAGS_3(pi32v2_fp32_branch, TCG_CALL_NO_SIDE_EFFECTS,
+                    i32, i32, i32, i32)
+diff --git a/target/pi32v2/translate.c b/target/pi32v2/translate.c
+index adcdb7e5ec..6a22c79102 100644
+--- a/target/pi32v2/translate.c
++++ b/target/pi32v2/translate.c
+@@ -840,7 +840,9 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+                 if (insn.op == PI32V2_PUSH_SPECIAL) {
+                     tcg_gen_qemu_st_i32(special[reg] ? special[reg] : tcg_constant_i32(0),
+                                         gen_stack_address(offset), 0, MO_LEUL);
+-                } else {
++                } else if (reg == 15) {
++                    tcg_gen_qemu_ld_i32(pc, gen_stack_address(offset), 0, MO_LEUL);
++                } else if (special[reg] && reg != 14) {
+                     tcg_gen_qemu_ld_i32(special[reg], gen_stack_address(offset),
+                                         0, MO_LEUL);
+                 }
+@@ -856,6 +858,9 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         }
+         if (insn.op == PI32V2_POP_SPECIAL) {
+             tcg_gen_addi_i32(sp, sp, offset);
++            if (insn.extra & BIT(15)) {
++                goto finish;
++            }
+         }
+         break;
+     }
+@@ -2155,6 +2160,9 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+                                   tcg_constant_i32(insn.op == PI32V2_FMADD ? PI32V2_FADD : PI32V2_FSUB),
+                                   regs[insn.rd], product);
+         } else {
++            if (insn.op == PI32V2_FMIN || insn.op == PI32V2_FMAX) {
++                gen_helper_pi32v2_fcmp_flags(flags, regs[insn.rs], regs[insn.extra]);
++            }
+             gen_helper_pi32v2_fp32(regs[insn.rd], tcg_constant_i32(insn.op),
+                                   regs[insn.rs], regs[insn.extra]);
+         }
+@@ -2344,13 +2352,16 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+ 
+         uint32_t body = start + 2;     /* fused rep forms may claim a longer length */
+ 
+-        tcg_gen_mov_i32(rep_left, count);
++        /* one rep runs at most 32 times: from 32 up, (count & 31) + 1, and the register keeps the rest */
++        tcg_gen_andi_i32(rep_left, count, 31);
++        tcg_gen_addi_i32(rep_left, rep_left, 1);
++        tcg_gen_movcond_i32(TCG_COND_LTU, rep_left, count, tcg_constant_i32(32), count, rep_left);
+         tcg_gen_movi_i32(rep_start, body);
+         tcg_gen_movi_i32(rep_end, body + insn.imm);
+         tcg_gen_movcond_i32(TCG_COND_EQ, pc, rep_left, tcg_constant_i32(0),
+                             tcg_constant_i32(body + insn.imm), tcg_constant_i32(body));
+         if (insn.rs != 0xff) {
+-            tcg_gen_movi_i32(regs[insn.rs], 0);
++            tcg_gen_sub_i32(regs[insn.rs], regs[insn.rs], rep_left);
+         }
+         goto finish;
+     }
+@@ -2383,6 +2394,7 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+             n = bit;
+         }
+         tcg_gen_extu_i32_i64(c, n);
++        tcg_gen_andi_i64(c, c, 0xff);
+         tcg_gen_umin_i64(c, c, tcg_constant_i64(32));
+         switch (kind) {
+         case 0: case 4: tcg_gen_or_i32(v, v, n); break;
+-- 
+2.53.0
+
