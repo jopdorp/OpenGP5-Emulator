@@ -20,9 +20,9 @@
   "map": {
     "std": [
       ["para", "turn", "SELECT"], ["para", "turn_pushed", "MOVE"], ["para", "short", "OK"], ["para", "long", "BACK"],
-      ["fx", "short", "JUMP_KIND", "fx"], ["amp", "short", "JUMP_KIND", "amp"], ["mod", "short", "JUMP_KIND", "mod"],
+      ["fx", "short", "JUMP_KIND", "gate/comp/eq"], ["amp", "short", "JUMP_KIND", "amp/drive"], ["mod", "short", "JUMP_KIND", "mod/wah"],
       ["dly", "short", "JUMP_KIND", "dly"], ["rev", "short", "JUMP_KIND", "rev"], ["cab", "short", "JUMP_KIND", "cab"],
-      ["fx", "long", "TOGGLE_KIND", "fx"], ["amp", "long", "TOGGLE_KIND", "amp"], ["mod", "long", "TOGGLE_KIND", "mod"],
+      ["fx", "long", "TOGGLE_KIND", "gate/comp/eq"], ["amp", "long", "TOGGLE_KIND", "amp/drive"], ["mod", "long", "TOGGLE_KIND", "mod/wah"],
       ["dly", "long", "TOGGLE_KIND", "dly"], ["rev", "long", "TOGGLE_KIND", "rev"], ["cab", "long", "TOGGLE_KIND", "cab"],
       ["home", "short", "HOME"], ["home", "long", "SAVE"],
       ["fs_1", "short", "FOOT", 0], ["fs_2", "short", "FOOT", 1],
