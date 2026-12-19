@@ -3,21 +3,13 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "pedal.h"
 
-enum sim_control {
-    SIM_LEFT, SIM_MIDDLE, SIM_RIGHT, SIM_PARA, SIM_PARA_PRESS,
-    SIM_FS1, SIM_FS2, SIM_DRUM, SIM_EXIT, SIM_GLOBAL, SIM_SAVE, SIM_VOLUME, SIM_DEMO
-};
+#define SIM_DEMO (-1)                   /* the control that plays or stops the demo clip */
 
-int sim_open(const char *dsp_path);
-unsigned sim_rate(void);
-void sim_control(enum sim_control control, int value);
-void sim_block(const int32_t *in, int32_t *stereo_out);
-void sim_screen(uint32_t *pixels, uint32_t *led);
-
-int sim_live_ui(const char *title, unsigned rate);
-void sim_live_control(enum sim_control control, int value);
-void sim_live_screen(uint32_t *pixels, uint32_t *led);
+int sim_live_ui(const struct pedal_desc *d, const char *title, const char *client);
+void sim_live_control(int control, int value);
+void sim_live_screen(uint32_t *pixels, uint32_t *lights, struct pedal_counters *counters);
 bool sim_live_running(void);
 bool sim_live_demo_available(void);
 bool sim_live_demo_playing(void);

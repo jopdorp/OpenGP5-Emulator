@@ -14,6 +14,7 @@
 
 #define PEDAL_MAX_JACKS 8                       /* inputs, outputs and lights each */
 #define PEDAL_MAX_BLOCK 1024                    /* frames */
+#define PEDAL_MAX_CONTROLS 32
 
 enum pedal_pixels { PEDAL_RGB565, PEDAL_BGR565_SWAPPED, PEDAL_RGB888, PEDAL_MONO };   /* the panel's own format */
 
