@@ -173,9 +173,12 @@ class QemuPedal:
         exe = d / "sim"
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", *flags, *sources, str(HOST / "qemu_pedal.c"),
                         str(HOST / self.name / f"{self.name}.c"), *libraries, "-o", str(exe)], check=True)
+        return exe, self.image(firmware, d), pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
+
+    def image(self, firmware, d):
         image = d / "flash.bin"
         subprocess.run([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)], check=True)
-        return exe, image, pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
+        return image
 
     def args(self, a): return os.environ.get("QEMU_PEDAL_ARGS", "").split()  # e.g. "-machine trace=on -D boot.log"
 
