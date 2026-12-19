@@ -40,6 +40,8 @@ struct pedal_desc {
     unsigned screen_w, screen_h;
     unsigned n_controls;
     const struct pedal_control *controls;
+    int realtime;                               /* 1: calls never block and fit a real-time callback, so live runs the
+                                                   pedal in the JACK callback, without the worker's extra period */
 };
 
 struct pedal_counters {

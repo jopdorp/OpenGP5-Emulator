@@ -261,7 +261,7 @@ static const struct pedal_desc desc = {
     .sample_rate = GP5_SAMPLE_RATE, .block_frames = BLOCK,
     .n_inputs = 1, .inputs = { "in" }, .n_outputs = 2, .outputs = { "out_l", "out_r" }, .n_lights = 1, .lights = { "LED" },
     .screen_w = GP5_SCREEN_W, .screen_h = GP5_SCREEN_H,
-    .n_controls = sizeof controls / sizeof controls[0], .controls = controls,
+    .n_controls = sizeof controls / sizeof controls[0], .controls = controls, .realtime = 1,
 };
 static struct pedal { const char *store; uint32_t shown_led; } pedal = { .shown_led = 0xFFFFFFFFu };
 

@@ -248,33 +248,40 @@ static bool configure_rate(unsigned rate)
     return true;
 }
 
+static bool work(void)
+{
+    unsigned rate = atomic_load_explicit(&audio.requested_rate, memory_order_acquire);
+    if (rate != audio.graph_rate && !configure_rate(rate)) return false;
+    apply_controls();
+    float input[CHUNK * PEDAL_MAX_JACKS];
+    size_t frame = sizeof *input * audio.ins, frames;
+    while ((frames = jack_ringbuffer_read_space(audio.in_ring) / frame)) {
+        if (frames > CHUNK) frames = CHUNK;
+        jack_ringbuffer_read(audio.in_ring, (char *)input, frames * frame);
+        bool ok = audio.input_ratio == 1.0
+            ? feed_firmware(input, (unsigned)frames)
+            : resample(audio.input_src, audio.input_ratio, input, (unsigned)frames, audio.ins, feed_firmware);
+        if (!ok) return false;
+        audio.screen_frames += (unsigned)frames;
+    }
+    if (audio.screen_frames >= rate / 30) {
+        audio.screen_frames = 0;
+        publish_screen();
+    }
+    return true;
+}
+
+static void stop_on_error(void)
+{
+    atomic_store(&audio_error, true);
+    atomic_store(&running, false);
+}
+
 static void *worker(void *unused)
 {
     (void)unused;
-    while (sem_wait(&audio.wake), sim_live_running()) {
-        unsigned rate = atomic_load_explicit(&audio.requested_rate, memory_order_acquire);
-        if (rate != audio.graph_rate && !configure_rate(rate)) goto error;
-        apply_controls();
-        float input[CHUNK * PEDAL_MAX_JACKS];
-        size_t frame = sizeof *input * audio.ins, frames;
-        while ((frames = jack_ringbuffer_read_space(audio.in_ring) / frame)) {
-            if (frames > CHUNK) frames = CHUNK;
-            jack_ringbuffer_read(audio.in_ring, (char *)input, frames * frame);
-            bool ok = audio.input_ratio == 1.0
-                ? feed_firmware(input, (unsigned)frames)
-                : resample(audio.input_src, audio.input_ratio, input, (unsigned)frames, audio.ins, feed_firmware);
-            if (!ok) goto error;
-            audio.screen_frames += (unsigned)frames;
-        }
-        if (audio.screen_frames >= rate / 30) {
-            audio.screen_frames = 0;
-            publish_screen();
-        }
-    }
-    return NULL;
-error:
-    atomic_store(&audio_error, true);
-    atomic_store(&running, false);
+    while (sem_wait(&audio.wake), sim_live_running())
+        if (!work()) stop_on_error();
     return NULL;
 }
 
@@ -294,6 +301,7 @@ static int process(jack_nframes_t frames, void *unused)
         if (sim_live_running() && jack_ringbuffer_write_space(audio.in_ring) >= in_bytes)
             jack_ringbuffer_write(audio.in_ring, (const char *)buffer, in_bytes);
         else short_of_audio = true;
+        if (desc->realtime && sim_live_running() && !work()) stop_on_error();
         if (sim_live_running()) got = (unsigned)(jack_ringbuffer_read(audio.out_ring, (char *)buffer, chunk * frame_out) / frame_out);
         short_of_audio |= got < chunk;
         for (unsigned i = 0; i < chunk; i++, at++)
@@ -354,7 +362,7 @@ int main(int argc, char **argv)
     int src_error_code;
     bool worker_started = false;
     pthread_t worker_thread;
-    audio.period = jack_get_buffer_size(client);
+    audio.period = desc->realtime ? 0 : jack_get_buffer_size(client);
     audio.in_ring = jack_ringbuffer_create(sizeof(float) * audio.ins * RING_FRAMES);
     audio.out_ring = jack_ringbuffer_create(sizeof(float) * audio.outs * RING_FRAMES);
     if (!audio.in_ring || !audio.out_ring || sem_init(&audio.wake, 0, 0)) goto close;
@@ -384,7 +392,7 @@ int main(int argc, char **argv)
     jack_on_shutdown(client, shutdown, NULL);
     publish_screen();
     atomic_store(&running, true);
-    if (!(worker_started = !pthread_create(&worker_thread, NULL, worker, NULL)) || jack_activate(client)) {
+    if ((!desc->realtime && !(worker_started = !pthread_create(&worker_thread, NULL, worker, NULL))) || jack_activate(client)) {
         fprintf(stderr, "Could not activate the JACK client\n");
         goto close;
     }
