@@ -1,0 +1,453 @@
+From 08ef6af76ec672efb2e3479752ec0378c1577230 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 15:03:43 +0100
+Subject: [PATCH] Make the NANOCORE as strict as the pedal: NOR busy times and
+ protection, no direct start unless asked, CPU and CLIC reset, USB host faults
+
+---
+ hw/intc/xt_clic.c   |  16 ++++
+ hw/riscv/nanocore.c | 206 ++++++++++++++++++++++++++++++++------------
+ 2 files changed, 168 insertions(+), 54 deletions(-)
+
+diff --git a/hw/intc/xt_clic.c b/hw/intc/xt_clic.c
+index 304c6d4..b36e551 100644
+--- a/hw/intc/xt_clic.c
++++ b/hw/intc/xt_clic.c
+@@ -612,6 +612,21 @@ static void xt_clic_realize(DeviceState *dev, Error **errp)
+     }
+ }
+ 
++static void xt_clic_reset(DeviceState *dev)
++{
++    XTCLICState *clic = XT_CLIC(dev);
++    int irqs = clic->num_harts * clic->num_sources;
++
++    memset(clic->clicintip, 0, irqs);
++    memset(clic->clicintie, 0, irqs);
++    memset(clic->clicintattr, 0, irqs);
++    memset(clic->clicintctl, 0, irqs);
++    memset(clic->nmbits, 0, clic->num_harts);
++    memset(clic->nlbits, 0, clic->num_harts);
++    memset(clic->mintthresh, 0, clic->num_harts * sizeof(*clic->mintthresh));
++    memset(clic->active_count, 0, clic->num_harts * sizeof(*clic->active_count));
++}
++
+ static Property xt_clic_properties[] = {
+     DEFINE_PROP_BOOL("vector", XTCLICState, nvbits, false),
+     DEFINE_PROP_UINT32("num-sources", XTCLICState, num_sources, 0),
+@@ -627,6 +642,7 @@ static void xt_clic_class_init(ObjectClass *klass, void *data)
+     set_bit(DEVICE_CATEGORY_CSKY, dc->categories);
+ 
+     dc->realize = xt_clic_realize;
++    dc->reset = xt_clic_reset;
+     device_class_set_props(dc, xt_clic_properties);
+     dc->desc = "cskysim type: INTC";
+     dc->user_creatable = true;
+diff --git a/hw/riscv/nanocore.c b/hw/riscv/nanocore.c
+index 11c4910..a3cd5dc 100644
+--- a/hw/riscv/nanocore.c
++++ b/hw/riscv/nanocore.c
+@@ -80,6 +80,11 @@ typedef struct Nor {                    /* the SPI NOR on QSPI0, a W25Q16 to the
+     uint32_t start;
+     bool cs, wel;
+     bool absent;                        /* no chip: MISO floats high, so status reads busy */
++    uint8_t sr[2];                      /* status registers 1 and 2 (BP2-0, TB, SEC; CMP), volatile here */
++    uint8_t page[256];                  /* a page program's data until CS rises */
++    int64_t busy_until;                 /* guest ns */
++    uint32_t done_off, done_len;        /* the span the file gets in full once the operation is over */
++    QEMUTimer *done;
+ } Nor;
+ 
+ typedef struct NanoState {
+@@ -113,18 +118,20 @@ typedef struct NanoState {
+     int turns[2];                       /* encoder detents still to send: MASTER, SELECTOR */
+     uint32_t battery;                   /* GPAI channel 4, raw 12 bit */
+     bool trace;
++    bool direct;                        /* start the -kernel application at every reset, as if a first stage had */
+     uint8_t ble[64];                    /* the frame the SoC is sending to the BLE module */
+     unsigned ble_n;
+     bool ble_timeout;                   /* IIR reports a character timeout once */
+     char *absent;                       /* parts that do not answer, for the hang study: see absent() */
+     char *usb_path;                     /* the USB host face: a socket tools/usbhost.py connects to */
+     int usb_fd, usb_host;
+-    uint8_t usb_rx[1024], usb_tx[1024]; /* slave mode: the one packet in each FIFO */
+-    unsigned usb_rx_pos, usb_tx_len;
++    uint8_t usb_rx[1024];               /* slave mode: the one packet in the RX FIFO */
++    unsigned usb_rx_pos;
++    uint8_t usb_tx[5][1024];            /* slave mode: each IN endpoint's words, by the FIFO window written */
++    unsigned usb_tx_len[5];
+     uint32_t usb_rx_sts, usb_rx_done;   /* the RX FIFO's status entry, the OUT interrupt its pop raises */
+     QEMUTimer *usb_timer;
+     QEMUTimer *wdt;
+-    XTCLICState *clic;
+     bool wdt_key;                       /* the first half of the clear sequence came */
+     bool wdt_fired;                     /* the reset under way is the watchdog's */
+     int rtc_fd;                         /* the RTC block, kept by the battery: FLASH.rtc */
+@@ -166,7 +173,7 @@ static void unmodelled(NanoState *s, hwaddr addr, bool write, uint32_t v)
+     }
+ }
+ 
+-/* ---- SPI NOR ---- */
++/* ---- SPI NOR: W25Q16JV datasheet rev. G (~/Documents/livewdf-datasheets/nanocore), typical times ---- */
+ 
+ static void nor_persist(Nor *f, uint32_t off, uint32_t len)
+ {
+@@ -175,16 +182,70 @@ static void nor_persist(Nor *f, uint32_t off, uint32_t len)
+     }
+ }
+ 
++static void nor_done(void *opaque)
++{
++    Nor *f = &((NanoState *)opaque)->nor;
++
++    nor_persist(f, f->done_off, f->done_len);
++    f->done_len = 0;
++}
++
++static bool nor_busy(Nor *f)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < f->busy_until;
++}
++
++/* An erase or program that touches a protected span is ignored (BP2-0, TB, SEC, CMP as in the protection tables) */
++static bool nor_protected(Nor *f, uint32_t off, uint32_t len)
++{
++    unsigned bp = f->sr[0] >> 2 & 7;
++    uint32_t size = !bp ? 0 : bp >= 6 ? FLASH_SIZE : f->sr[0] & 0x40 ? MIN(4 * KiB << (bp - 1), 32 * KiB) : 64 * KiB << (bp - 1);
++    uint32_t lo = f->sr[0] & 0x20 ? 0 : FLASH_SIZE - size;
++
++    return len && (f->sr[1] & 0x40 ? off < lo || off + len > lo + size : size && off < lo + size && off + len > lo);
++}
++
++/* The operation takes us of guest time; until then only status reads answer, and the file holds what a power cut
++ * would leave: each byte part old, part new (a fixed scatter of bits). new NULL is an erase. */
++static void nor_op(NanoState *s, uint32_t off, uint32_t len, const uint8_t *new, int64_t us)
++{
++    Nor *f = &s->nor;
++    g_autofree uint8_t *cut = g_malloc(len);
++
++    nor_done(s);                            /* the last operation's timer may not have run yet */
++    f->wel = false;
++    if (nor_protected(f, off, len)) {
++        TRACE(s, "nor %06x +%u protected, ignored\n", off, len);
++        return;
++    }
++    for (uint32_t i = 0; i < len; i++) {
++        uint8_t mix = (off + i) * 2654435761u >> 24;
++        cut[i] = (f->mem[off + i] & ~mix) | ((new ? new[i] : 0xff) & mix);
++    }
++    if (len && f->fd >= 0 && pwrite(f->fd, cut, len, off) != len) {
++        error_report("nanocore: cannot write the flash file");
++    }
++    new ? memcpy(f->mem + off, new, len) : memset(f->mem + off, 0xff, len);
++    f->done_off = off;
++    f->done_len = len;
++    f->busy_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + us * 1000;
++    timer_mod(f->done, f->busy_until);
++}
++
+ static void nor_select(NanoState *s, bool cs)
+ {
+     Nor *f = &s->nor;
+ 
+     if (!cs && f->cs && f->n >= 4) {
+         TRACE(s, "nor %02x %06x +%u%s\n", f->cmd, f->start, f->n - 4, f->wel ? "" : " (not write-enabled)");
+-        if (f->cmd == 0x02 || f->cmd == 0x32) {
+-            f->wel = false;
++        if ((f->cmd == 0x02 || f->cmd == 0x32) && f->wel) {
++            nor_op(s, f->start & (FLASH_SIZE - 1) & ~0xffu, 256, f->page, 400);
+         }
+     }
++    if (!cs && f->cs && (f->cmd == 0x01 || f->cmd == 0x31) && f->n > 1 && f->wel) {
++        TRACE(s, "nor status %02x %02x\n", f->sr[0], f->sr[1]);
++        nor_op(s, 0, 0, NULL, 10000);
++    }
+     f->cs = cs;
+     f->n = 0;
+ }
+@@ -192,22 +253,26 @@ static void nor_select(NanoState *s, bool cs)
+ static void nor_tx(NanoState *s, uint8_t b)
+ {
+     Nor *f = &s->nor;
+-    uint32_t a = f->addr & (FLASH_SIZE - 1), size = 0;
++    uint32_t size;
+ 
+     if (!f->cs) {
+         return;
+     }
+     if (f->n++ == 0) {
+-        f->cmd = b;
++        f->cmd = nor_busy(f) && b != 0x05 ? 0 : b;     /* while busy the chip takes only status reads */
+         f->addr = 0;
+-        if (b == 0x06) {
++        if (f->cmd == 0x06) {
+             f->wel = true;
+-        } else if (b == 0x04) {
+-            f->wel = false;
+-        } else if ((b == 0xc7 || b == 0x60) && f->wel) {
+-            memset(f->mem, 0xff, FLASH_SIZE);
+-            nor_persist(f, 0, FLASH_SIZE);
++        } else if (f->cmd == 0x04) {
+             f->wel = false;
++        } else if ((f->cmd == 0xc7 || f->cmd == 0x60) && f->wel) {
++            nor_op(s, 0, FLASH_SIZE, NULL, 5000000);
++        }
++        return;
++    }
++    if (f->cmd == 0x01 || f->cmd == 0x31) {
++        if (f->wel && f->n <= 3) {
++            f->sr[f->cmd == 0x31 || f->n == 3] = b & (f->cmd == 0x31 || f->n == 3 ? 0x40 : 0x7c);
+         }
+         return;
+     }
+@@ -216,18 +281,16 @@ static void nor_tx(NanoState *s, uint8_t b)
+         if (f->n == 4) {
+             f->start = f->addr;
+             size = f->cmd == 0x20 ? 4 * KiB : f->cmd == 0x52 ? 32 * KiB : f->cmd == 0xd8 ? 64 * KiB : 0;
+-            a = f->addr & (FLASH_SIZE - 1) & ~(size - 1);
+             if (size && f->wel) {
+-                memset(f->mem + a, 0xff, size);
+-                nor_persist(f, a, size);
+-                f->wel = false;
++                nor_op(s, f->addr & (FLASH_SIZE - 1) & ~(size - 1), size, NULL, size == 4 * KiB ? 45000 : size == 32 * KiB ? 120000 : 150000);
++            } else if (f->cmd == 0x02 || f->cmd == 0x32) {
++                memcpy(f->page, f->mem + (f->addr & (FLASH_SIZE - 1) & ~0xffu), 256);
+             }
+         }
+         return;
+     }
+-    if ((f->cmd == 0x02 || f->cmd == 0x32) && f->wel) {    /* page program wraps inside its 256-byte page */
+-        f->mem[a] &= b;
+-        nor_persist(f, a, 1);
++    if (f->cmd == 0x02 || f->cmd == 0x32) {                /* page program wraps inside its 256-byte page */
++        f->page[f->addr & 0xff] &= b;
+         f->addr = (f->addr & ~0xffu) | ((f->addr + 1) & 0xff);
+     }
+ }
+@@ -247,9 +310,12 @@ static uint8_t nor_rx(NanoState *s)
+         f->n++;
+         break;
+     case 0x05:
+-        v = f->wel ? 2 : 0;
++        v = (f->sr[0] & 0x7c) | f->wel << 1 | nor_busy(f);
++        break;
++    case 0x35:
++        v = f->sr[1];
+         break;
+-    case 0x35: case 0x15:
++    case 0x15:
+         v = 0;
+         break;
+     case 0x03: case 0x0b: case 0x3b: case 0x6b: case 0xbb: case 0xeb:
+@@ -904,7 +970,11 @@ static void usb_irq(NanoState *s)
+     daint &= *reg(s, USB_DEV + 0x218);
+     *sts = (*sts & ~(3u << 18)) | (daint & 0xffff ? 1u << 18 : 0) | (daint >> 16 ? 1u << 19 : 0);
+     if (usb_slave(s)) {                                         /* RXFLVL and NPTXFE follow the FIFOs */
+-        *sts = (*sts & ~0x30u) | (s->usb_rx_sts ? 0x10 : 0) | (s->usb_tx_len ? 0 : 0x20);
++        bool empty = true;
++        for (unsigned ep = 0; ep < USB_EPS; ep++) {
++            empty &= !s->usb_tx_len[ep];
++        }
++        *sts = (*sts & ~0x30u) | (s->usb_rx_sts ? 0x10 : 0) | (empty ? 0x20 : 0);
+     }
+     qemu_set_irq(s->irq[IRQ_USB], (*reg(s, USB_DEV + 0x04) & (1 << 9)) && (*sts & *reg(s, USB_DEV + 0x14)));
+ }
+@@ -924,11 +994,14 @@ static void usb_write(NanoState *s, hwaddr off, uint32_t v)
+     } else if (off == 0x04 && !absent(s, "usb")) {              /* core soft reset and FIFO flushes end at once */
+         *r = v & ~0x37u;
+         s->usb_rx_sts = v & 3 ? 0 : s->usb_rx_sts;
+-        s->usb_tx_len = v & 5 ? 0 : s->usb_tx_len;
+-    } else if (off >= 0x1000) {                                 /* slave mode: one word into the TX FIFO */
+-        if (s->usb_tx_len < sizeof(s->usb_tx)) {
+-            stl_le_p(s->usb_tx + s->usb_tx_len, v);
+-            s->usb_tx_len += 4;
++        if (v & 5) {
++            memset(s->usb_tx_len, 0, sizeof(s->usb_tx_len));
++        }
++    } else if (off >= 0x1000) {                                 /* slave mode: one word into an endpoint's TX FIFO */
++        unsigned ep = off / 0x1000 - 1;
++        if (ep < USB_EPS && s->usb_tx_len[ep] < sizeof(s->usb_tx[ep])) {
++            stl_le_p(s->usb_tx[ep] + s->usb_tx_len[ep], v);
++            s->usb_tx_len[ep] += 4;
+         }
+     } else {
+         *r = v;
+@@ -963,6 +1036,9 @@ static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned
+     uint32_t *cfg, *size, *dma, *intr, mps, len, pkts, done;
+     bool slave = usb_slave(s);
+ 
++    if (op > USB_FRAME) {
++        return USB_STALL;
++    }
+     if (op == USB_FRAME) {
+         stl_le_p(buf, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+         *n = 4;
+@@ -973,7 +1049,8 @@ static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned
+             return USB_NAK;                                     /* soft-disconnected: the pull-up is off */
+         }
+         *reg(s, USB_DEV + 0x10) |= 1 << 12 | 1 << 13;           /* USB reset, enumeration done at high speed */
+-        s->usb_rx_sts = s->usb_tx_len = 0;
++        s->usb_rx_sts = 0;
++        memset(s->usb_tx_len, 0, sizeof(s->usb_tx_len));
+         usb_irq(s);
+         return USB_ACK;
+     }
+@@ -995,8 +1072,11 @@ static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned
+         return USB_NAK;
+     }
+     mps = ep ? *cfg & 0x7ff : 64 >> (*cfg & 3);
++    if (!in && *n > (op == USB_SETUP ? 8 : mps)) {
++        return USB_STALL;                                       /* babble: more than a packet holds */
++    }
+     len = MIN(*size & 0x7ffff, in ? mps : *n);
+-    if (slave && in && len && !s->usb_tx_len) {
++    if (slave && in && len && !s->usb_tx_len[ep]) {
+         *intr |= 1 << 4;                                        /* IN token with the TX FIFO empty */
+         usb_irq(s);
+         return USB_NAK;
+@@ -1004,10 +1084,12 @@ static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned
+     if (slave && !in && s->usb_rx_sts) {
+         return USB_NAK;                                         /* the RX FIFO still holds a packet */
+     }
+-    if (slave && in) {
+-        len = MIN(len, s->usb_tx_len);
+-        memcpy(buf, s->usb_tx, len);
+-        s->usb_tx_len = 0;                                      /* the rest is the last word's padding */
++    if (slave && in) {                                          /* a packet takes whole words; the rest stays */
++        unsigned words = MIN(ROUND_UP(len, 4), s->usb_tx_len[ep]);
++        len = MIN(len, s->usb_tx_len[ep]);
++        memcpy(buf, s->usb_tx[ep], len);
++        s->usb_tx_len[ep] -= words;
++        memmove(s->usb_tx[ep], s->usb_tx[ep] + words, s->usb_tx_len[ep]);
+     } else if (slave) {
+         memcpy(s->usb_rx, buf, len);
+         s->usb_rx_sts = ep | len << 4 | (op == USB_SETUP ? 6 : 2) << 17;
+@@ -1037,28 +1119,35 @@ static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned
+ /* Requests are taken once a USB frame (1 ms of guest time), so the firmware sees the host at a fixed rate */
+ static bool usb_request(NanoState *s)
+ {
+-    uint8_t head[4], buf[1027];
++    uint8_t head[4], buf[3 + 65535];
+     unsigned n;
+     int status, ready;
++    ssize_t got = recv(s->usb_host, head, 4, MSG_PEEK | MSG_DONTWAIT);
+ 
+-    if (recv(s->usb_host, head, 4, MSG_PEEK | MSG_DONTWAIT) != 4 || ioctl(s->usb_host, FIONREAD, &ready) ||
+-        ready < 4 + lduw_le_p(head + 2)) {
++    if (got == 0) {
++        goto unplugged;
++    }
++    if (got != 4 || ioctl(s->usb_host, FIONREAD, &ready) || ready < 4 + lduw_le_p(head + 2)) {
+         return false;
+     }
+-    n = MIN(lduw_le_p(head + 2), 1024);
++    n = lduw_le_p(head + 2);
+     if (recv(s->usb_host, head, 4, 0) != 4 || (n && recv(s->usb_host, buf + 3, n, 0) != n)) {   /* recv of 0 waits */
+-        return false;
++        goto unplugged;
+     }
+-    status = usb_packet(s, head[0], head[1], buf + 3, &n);
+-    TRACE(s, "usb %s ep%u %u bytes: %s\n", (const char *[]){ "reset", "setup", "out", "in", "frame" }[MIN(head[0], 4)], head[1], n,
++    status = n > 1024 ? USB_STALL : usb_packet(s, head[0], head[1], buf + 3, &n);
++    TRACE(s, "usb %s ep%u %u bytes: %s\n", (const char *[]){ "reset", "setup", "out", "in", "frame", "?" }[MIN(head[0], 5)], head[1], n,
+           (const char *[]){ "ACK", "NAK", "STALL" }[status]);
+     buf[0] = status;
+     n = (head[0] == USB_IN || head[0] == USB_FRAME) && status == USB_ACK ? n : 0;
+     stw_le_p(buf + 1, n);
+-    if (send(s->usb_host, buf, 3 + n, 0) != 3 + n) {
+-        error_report("nanocore: the USB host went away");
++    if (send(s->usb_host, buf, 3 + n, MSG_NOSIGNAL) == 3 + n) {
++        return true;
+     }
+-    return true;
++unplugged:                                  /* the cable is out: the next host connects afresh */
++    TRACE(s, "usb host gone\n");
++    close(s->usb_host);
++    s->usb_host = -1;
++    return false;
+ }
+ 
+ static void usb_frame(void *opaque)
+@@ -1341,6 +1430,8 @@ static bool dev_write(NanoState *s, hwaddr addr, uint32_t v)
+         usb_write(s, addr - USB_DEV, v);
+     } else if (addr == ADCIM + 0x04 && !absent(s, "adcim")) {   /* CALCSR: calibration ends at once, offset ideal */
+         *reg(s, addr) = (v & 0xf000fffe) | 0x832 << 16;
++    } else if (blk == RTC && off != 0xfc && (*reg(s, RTC + 0xfc) & 0xff) != 0xac) {
++        TRACE(s, "RTC write %03x = %02x without the key 0xac at 0xfc: dropped\n", (unsigned)off, v);
+     } else if (blk == RTC) {
+         *reg(s, addr) = v;
+         if (s->rtc_fd >= 0 && pwrite(s->rtc_fd, reg(s, addr), 4, off) != 4) {
+@@ -1495,16 +1586,13 @@ static void nanocore_reset(void *opaque)
+     }
+     *reg(s, WRI) |= warm << 10;            /* WDT reset; zero reads as power-on (hal_wri.c) */
+     s->wdt_fired = s->wdt_key = false;
+-    s->usb_rx_sts = s->usb_tx_len = 0;
++    s->usb_rx_sts = 0;
++    memset(s->usb_tx_len, 0, sizeof(s->usb_tx_len));
+     timer_del(s->wdt);
+     s->nor.cs = s->nor.wel = false;
+     s->qspi_tx = s->qspi_rx = s->qspi_dummy = 0;
+     memset(s->dma_off, 0, sizeof(s->dma_off));
+-    memset(s->clic->clicintie, 0, s->clic->num_sources);   /* the interrupt controller has no reset of its own */
+-    memset(s->clic->clicintip, 0, s->clic->num_sources);
+-    memset(s->clic->clicintattr, 0, s->clic->num_sources);
+-    memset(s->clic->clicintctl, 0, s->clic->num_sources);
+-    s->clic->active_count[0] = 0;
++    cpu_reset(CPU(s->cpu));                 /* not on a bus, so the system reset passes it by */
+     if (s->entry) {
+         s->cpu->env.pc = s->entry;
+         s->cpu->env.gpr[10] = 4 | (4 << 4);    /* boot params a0 from the SPL: BD_SPINOR on BC_SPI0, cold boot */
+@@ -1537,7 +1625,6 @@ static void nanocore_init(MachineState *m)
+     stl_le_p((uint8_t *)memory_region_get_ram_ptr(brom) + 4, 0xffdff06f);  /* j . - 4 */
+ 
+     clic = xt_clic_create(0x20800000, true, 1, 128, 3);
+-    s->clic = XT_CLIC(clic);
+     for (int i = 0; i < 128; i++) {
+         s->irq[i] = qdev_get_gpio_in(clic, i);
+     }
+@@ -1562,6 +1649,7 @@ static void nanocore_init(MachineState *m)
+     timer_mod(s->gpai, 0);
+     timer_mod(s->audio, 0);
+     s->nor.fd = s->rtc_fd = -1;
++    s->nor.done = timer_new_ns(QEMU_CLOCK_VIRTUAL, nor_done, s);
+     s->nor.absent = absent(s, "flash");
+     memset(s->nor.mem, 0xff, FLASH_SIZE);
+     if (s->flash_path) {
+@@ -1581,8 +1669,7 @@ static void nanocore_init(MachineState *m)
+             exit(1);
+         }
+     }
+-    /* with a first stage in NOR the boot ROM starts it; without, the application starts where the SPL would leave it */
+-    if (memcmp(s->nor.mem, "AIC ", 4) &&
++    if (s->direct &&
+         load_elf(m->kernel_filename, NULL, NULL, NULL, &s->entry, NULL, NULL, NULL, 0, EM_RISCV, 1, 0) < 0) {
+         error_report("nanocore: cannot load %s", m->kernel_filename);
+         exit(1);
+@@ -1638,6 +1725,16 @@ static void set_trace(Object *obj, bool v, Error **errp)
+     ((NanoState *)obj)->trace = v;
+ }
+ 
++static bool get_direct(Object *obj, Error **errp)
++{
++    return ((NanoState *)obj)->direct;
++}
++
++static void set_direct(Object *obj, bool v, Error **errp)
++{
++    ((NanoState *)obj)->direct = v;
++}
++
+ static char *get_flash(Object *obj, Error **errp)
+ {
+     return g_strdup(((NanoState *)obj)->flash_path);
+@@ -1657,6 +1754,7 @@ static void nanocore_class_init(ObjectClass *oc, void *data)
+     object_class_property_add_str(oc, "flash", get_flash, set_flash);
+     object_class_property_add_str(oc, "link", get_link, set_link);
+     object_class_property_add_bool(oc, "trace", get_trace, set_trace);
++    object_class_property_add_bool(oc, "direct", get_direct, set_direct);
+     object_class_property_add_str(oc, "absent", get_absent, set_absent);
+     object_class_property_add_str(oc, "usb-socket", get_usb, set_usb);
+ }
+-- 
+2.53.0
+

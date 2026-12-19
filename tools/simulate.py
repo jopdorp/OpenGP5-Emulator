@@ -201,7 +201,9 @@ class NanoCore(QemuPedal):
         those parts never answer (codec flash spienc dma i2s lcd vblank gpai usb sid adcim ble); NANOCORE_USB=SOCKET:
         the USB port, for tools/usbhost.py"""
         trace, missing, usb = (os.environ.get("NANOCORE_" + k) for k in ("TRACE", "ABSENT", "USB"))
-        return ["-machine", f"flash={pathlib.Path(a.store or self.flash).resolve()}"] + \
+        flash = pathlib.Path(a.store or self.flash).resolve()
+        first_stage = flash.exists() and flash.open("rb").read(4) == b"AIC "    # else the .fmu's application starts directly
+        return ["-machine", f"flash={flash}"] + ([] if first_stage else ["-machine", "direct=on"]) + \
             (["-machine", "trace=on", "-d", "unimp", "-D", str(pathlib.Path(trace).resolve())] if trace else []) + \
             (["-machine", f"absent={missing}"] if missing else []) + \
             (["-machine", f"usb-socket={pathlib.Path(usb).resolve()}"] if usb else [])

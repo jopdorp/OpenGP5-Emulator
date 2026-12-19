@@ -2,10 +2,11 @@
 
 ## Build and run
 
-    nanocore/build.sh                                   # XuanTie QEMU 0258f62b + patches/ -> ~/.cache/nanocore-qemu/build
+    nanocore/build.sh                                   # XuanTie QEMU 0258f62b + patches/ (re-applied when they change) -> ~/.cache/nanocore-qemu/build
     python3 -I nanocore/flash.py default.uia1 flash.bin # erased 2 MiB NOR with the UI theme (from ToneCommand's host.dat)
     python3 tools/simulate.py --pedal nanocore nanocore-1.2.fmu --store flash.bin --in di.wav --out y.wav --shots DIR --script s.txt
-    python3 nanocore/check_passthrough.py nanocore-1.2.fmu flash.bin   # the one end-to-end check
+    python3 nanocore/check_passthrough.py nanocore-1.2.fmu flash.bin   # the audio end-to-end check
+    python3 nanocore/check_update.py flash.bin other-os.itb            # the update end-to-end check (flash with a first stage)
     NANOCORE_TRACE=FILE ...                             # bring-up log: every IO write with pc, panel commands, codec registers, NOR commands, DMA tasks
 
 Controls in scripts: `master turn N`, `master click | hold | down | up` (hold = 0.8 s, the firmware's long press is
@@ -23,10 +24,13 @@ runs unpatched from 0x40000000 on it.
 Memory: SRAM 1 MiB at 0x30040000 with ITCM/DTCM aliases at 0/128 KiB, PSRAM at 0x40000000 (8 MiB mapped), SYSMAP.
 CLIC at 0x20800000, CORET (CLINT-style) at 0x20000000 counting 4 MHz. DMA v1.x task lists (memcpy, memset,
 peripheral ports SPI0/I2S0/UART5), QSPI0 + SPI_ENC (identity cipher, empty detect) + W25Q16 NOR as a persistent
-file with erase/program/WEL semantics. DE UI layer + vblank, LCD DBI with an ST7789 command decoder into a 320x240
+file with erase/program/WEL semantics, the W25Q16JV datasheet's typical busy times (page 0.4 ms, 4/32/64 KiB erase
+45/120/150 ms, chip 5 s, status write 10 ms; only status reads answer meanwhile) and its status-register block
+protection. During an operation the file holds a fixed scatter of old and new bits, which is what a power cut (the
+process killed) leaves; the full result lands when the busy time ends. DE UI layer + vblank, LCD DBI with an ST7789 command decoder into a 320x240
 frame. I2C2 + NAU88L21 register file; I2S0 moved 8 frames a step at 48 kHz; the codec's volumes, mutes and
 enables applied to the outputs. GPIO with edge interrupts (encoders, buttons, power key), GPAI channel 4 battery,
-SID/efuse, USB device reset handshakes (no host), UART5 BLE module answering the version query.
+SID/efuse, the USB device controller (below), UART5 BLE module answering the version query.
 
 Synthesised, not from the pedal: the NOR JEDEC id (W25Q16, size from the firmware's partition table ending at
 2 MiB), the BLE module's name string, battery 3400 raw, the 2 s power-key hold at power-on.
@@ -37,8 +41,10 @@ The device controller (0x10200000, IRQ 34, DWC2-derived and compacted, driven by
 mode) is modelled at packet level, split from its host face as QEMU's aspeed-udc is. The host face is a socket
 (`-machine usb-socket=PATH`, NANOCORE_USB with simulate.py) instead of a QEMU USB bus: there is no guest host
 controller to put on that bus, and a socket lets tools/usbhost.py, a pedal-agnostic Python host, script the transfers
-(like Zephyr's virtual host on its virtual bus). Requests are taken once a guest millisecond (one USB frame), so runs
-stay reproducible. Stock 1.2 enumerates as 33c3:1301 "Ember" "Nanocore": UAC1 with 2-channel 16-bit 48 kHz
+(like Zephyr's virtual host on its virtual bus). Requests are taken once a guest millisecond (one USB frame); which
+millisecond a request lands in depends on the host's wall clock, so runs with a host are not reproducible to the
+millisecond. A packet longer than the endpoint's max packet size, a request over 1024 bytes or an unknown op is
+answered STALL; a host that closes the socket is a cable unplug, and the next one connects afresh. Stock 1.2 enumerates as 33c3:1301 "Ember" "Nanocore": UAC1 with 2-channel 16-bit 48 kHz
 playback (iso 0x02, async, feedback 0x82) and recording (iso 0x81), and USB MIDI on bulk 0x03/0x83.
 
 USB MIDI reaches the application: CC80 opens and closes the tuner, CC26 0 turns the DEL block off. Program change
@@ -51,8 +57,10 @@ through the watchdog 14 ms later: the update entry is a reboot with a reason, no
     python3 -I nanocore/fmu.py nanocore-1.2.fmu os.itb      # the plaintext FIT the os partition holds
     python3 -I nanocore/flash.py default.uia1 flash.bin ~/.cache/nanocore-qemu/sdk/out/{bootloader.bin,d13x.pbp} os.itb
 
-With a boot image at NOR 0 the machine boots ROM stub -> first stage -> application from the flash (the .fmu given
-to simulate.py is then not used); without one it starts the .fmu's application directly as before. The RTC block is
+The machine always boots ROM stub -> first stage -> application from the flash. Only `-machine direct=on` starts the
+-kernel application at every reset instead, as if a first stage had; simulate.py sets it when the flash has no boot
+image (audio checks on a plain flash), and no update run uses it, so a dead first stage stays dead. There is no
+second boot copy: NOR slot 1 at 0x20000 lies across spl, env and os. The RTC block is
 kept in FLASH.rtc, as the pedal's battery keeps the RTC domain (INFERRED: the public "power-cycle three times"
 recovery needs a counter that survives a power cycle).
 
@@ -86,20 +94,26 @@ passthrough check passes booted this way (delay 160, gain 0.499999, error 1 LSB)
 
 Reset: a watchdog reset is a system reset, not an exit. It restarts at the ROM stub with a0 marked warm, WRI
 RST_FLAG bit 10 set (write 1 to clear; a power-on leaves it 0, which hal_wri reads as POR), the RTC page kept, every
-other register page zeroed and the interrupt controller's enables and pending bits cleared (the CLIC model has no reset
-of its own; left alone, the application's enabled USB interrupt traps the first stage at its first USB event). RAM
+other register page zeroed, the CPU through its own reset (the machine calls it: the CPU sits on no bus) and the CLIC
+through the reset patches/0007 gives it (the fork's CLIC had none; left alone, the application's enabled USB
+interrupt traps the first stage at its first USB event). RTC writes only land behind the key 0xac at +0xfc. RAM
 keeps its contents, as on the chip, where only the power cut loses it; the ROM stub reloads the first stage over it.
 A power cut is the emulator process ending: NOR and FLASH.rtc keep what was written, byte by byte.
 
-Restart into update (run 2026-12-19): stock 1.2 enumerates as 33c3:1301 'Ember' 'Nanocore'; the SysEx on its MIDI OUT
-endpoint 3 at 7035 ms gives a watchdog reset at 7041 ms, the first stage prints "nanocore: reboot reason 5, USB
+Observed vs stand-in: from stock 1.2 itself we observe only the restart (SysEx -> SPL partition read -> RTC 0x50 ->
+watchdog reset). Everything after the reset, from the reason-5 check on, is our SDK first stage standing in for the
+pedal's unpublished one: marked [stand-in] below.
+
+Restart into update (run 2026-12-19): [observed] stock 1.2 enumerates as 33c3:1301 'Ember' 'Nanocore'; the SysEx on its MIDI OUT
+endpoint 3 at 7035 ms gives a watchdog reset at 7041 ms; [stand-in] the first stage prints "nanocore: reboot reason 5, USB
 upgrade" and tools/usbhost.py then sees 33c3:6677 'Artinchip Device', one vendor interface ff/ff with bulk 0x81 and
 0x02 (512 bytes). The first stage's USB driver runs the controller in slave mode (CPU FIFOs, INIT bit 11 clear), which
-the machine now models next to the application's DMA mode: one packet in each FIFO, GRXSTSP pops the RX status and
+the machine now models next to the application's DMA mode: one packet in the RX FIFO, a TX FIFO per IN endpoint
+(by the window written, a packet taking whole words and leaving the rest), GRXSTSP pops the RX status and
 raises that endpoint's OUT interrupt, an IN token with the TX FIFO empty NAKs and sets ITTXFE (the driver waits for
 it), RXFLVL and NPTXFE follow the FIFOs.
 
-Boot counter, who does what: our first stage adds one at every start (cold or warm) before it loads os, and the
+Boot counter, who does what: [stand-in] our first stage adds one at every start (cold or warm) before it loads os, and the
 application clears it once the boot is confirmed (5777 ms) and on a deliberate power-off; it never adds. A start that
 finds three unconfirmed starts runs the upgrade instead and resets the count. Run: three power-ons cut at 40 s
 real (about 1 s guest) left the count at 1, 2, 3; the fourth printed "nanocore: three unconfirmed starts, USB upgrade"
@@ -107,7 +121,7 @@ and went into the upgrade loop. So three interrupted starts end in update mode a
 ours, inferred from the application's side of it (magic, check byte, two-bit count); the pedal's first stage may
 count differently.
 
-Host client: tools/aicupg.py speaks the SDK's upgrade protocol (generic: any first stage built from this SDK), and
+Host client [stand-in protocol]: tools/aicupg.py speaks the SDK's upgrade protocol (generic: any first stage built from this SDK), and
 nanocore/update.py adds the NANOCORE part (the restart SysEx, the 33c3:1301 and 33c3:6677 ids, spi-nor, a lone file
 goes to os). Precedent: the prior-art sweep found no open host source (AiBurn is a Windows binary), so it follows
 the SDK's device side; its transport is USB mass storage's bulk-only CBW/CSW, packet level like the rest of the
@@ -171,4 +185,3 @@ No run reached the watchdog's 60 s.
 - On a fresh store an effect only processes after its ON switch is toggled off and on (click the switch, turn back,
   turn forward, click), although the UI shows every module ON. Where the firmware keeps that flag is not known.
 - Watchdog modelled (60 s, fed every 250 ms from 5.77 s); the main screen is up before 6 s.
-- USB audio (UAC1, 2x24-bit at 44.1 kHz) and MIDI are in the descriptors but not runnable: no host side.
