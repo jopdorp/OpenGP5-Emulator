@@ -2,7 +2,8 @@
 """NanoCore .fmu -> ELF of the FIT segments, for QEMU's loader (python3 -I nanocore/fmu.py in.fmu out.elf).
 
 LUM0 header, SHA256-counter XOR stream over the payload, plaintext CRC32 trailer; the payload is a U-Boot FIT
-whose images load at their 'load' address (re-nanocore docs/firmware-format.txt, firmware-decoding.txt).
+whose images load at their 'load' address. Format and KEY as published by https://github.com/jcuhnoio/re-nanocore in
+docs/firmware-format.txt and docs/firmware-decoding.txt (also tools/firmware_decode/decode.py there).
 The signatures are not checked: the CRC and the FIT parse are enough to know the decode is right."""
 import hashlib, struct, sys, zlib
 

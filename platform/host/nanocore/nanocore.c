@@ -1,5 +1,5 @@
 /* The LIVTRA NanoCore as a QEMU machine (nanocore/, hw/riscv/nanocore.c in the QEMU tree). Controls in the
- * machine's order. 44.1 kHz, 64-frame blocks as the stock firmware runs them. The CPU counts one instruction per
+ * machine's order. 48 kHz, 64-frame blocks as the stock firmware runs them. The CPU counts one instruction per
  * 2 ns (icount shift 1), near the 480 MHz core clock. */
 #include "pedal.h"
 #include "qemu_pedal.h"

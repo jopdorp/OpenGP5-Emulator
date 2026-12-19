@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An erased 2 MiB NANOCORE flash with the UI theme in its ui_asset partition (python3 -I nanocore/flash.py
 default.uia1 out.bin). default.uia1 is assets/nanocore/default_theme/default.uia1 of ToneCommand's host.dat
-(re-nanocore's decode_host_pack.py unpacks it). Without it the firmware draws every glyph as a box."""
+(tools/host_pack/decode_host_pack.py of https://github.com/jcuhnoio/re-nanocore unpacks it). Without it the firmware draws every glyph as a box."""
 import sys
 
 UI_ASSET = 0x1a8000
