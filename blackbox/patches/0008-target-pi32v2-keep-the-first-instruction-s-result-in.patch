@@ -1,0 +1,31 @@
+From fd36dcc35a2162b0d23df0280d482c487c4b7d95 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 13:08:08 +0100
+Subject: [PATCH 8/9] target/pi32v2: keep the first instruction's result in a
+ parallel pair
+
+On the chip, when both halves of a pair write one register the first one's result stays, and a half write keeps the load's other half (pi32v2-isa hw/smk37-2026-12-10-fp-pairs). The stock BlackBox firmware relies on it: opening the delay page set the output volume to zero.
+---
+ target/pi32v2/translate.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/target/pi32v2/translate.c b/target/pi32v2/translate.c
+index 0d8e61966c..adcdb7e5ec 100644
+--- a/target/pi32v2/translate.c
++++ b/target/pi32v2/translate.c
+@@ -2520,7 +2520,11 @@ finish:
+     if (second_base) {
+         tcg_gen_mov_i32(regs[second.rs], second_base);
+     }
+-    if (second_value) {
++    /* where both write a register, the first's result stays; a half write keeps the load's other half */
++    if (second_value && second.rd == insn.rd && insn.op == PI32V2_LI_HALF) {
++        tcg_gen_deposit_i32(regs[insn.rd], second_value, tcg_constant_i32(insn.imm),
++                            insn.extra ? 16 : 0, 16);
++    } else if (second_value && second.rd != insn.rd) {
+         tcg_gen_mov_i32(regs[second.rd], second_value);
+     }
+     if (remaining) {
+-- 
+2.53.0
+

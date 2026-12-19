@@ -12,7 +12,7 @@
 4. Host: a file `platform/host/<pedal>/<pedal>.c` with `pedal_describe()` and `const struct qemu_pedal qemu_pedal` (binary, QEMU args, instructions per block, pixel format); link it with `qemu_pedal.c`.
 5. `tools/simulate.py`: one `QemuPedal("<pedal>")` entry in `PEDALS`; `<pedal>/fwsc.py`-style converter turns the update file into what `-kernel` takes.
 
-## Learned while emulating (not in the survey)
+## Learned while emulating
 
 - The fork's decoder lists instructions one encoding at a time; Disposition's builds need parallel pairs in general
   (`C000..DFFF` and `F000..F7FF` first words plus a 16-bit load/store), `dbnz` (`EA0r`), the if-compare-immediate
@@ -29,7 +29,30 @@
   about 250 MIPS each, near the chip's 240 MHz). A one-core image such as Disposition then runs twice as fast as the
   chip, so its timing numbers are optimistic. Stock uses 64-frame audio halves; the codec model hands them to the host
   in 128-frame blocks, one block of input latency.
-- `-machine trace=on -d guest_errors -D log`: every register access with guest time, runs of polling over 1 ms, both
+- `-machine trace=on -d unimp -D log`: every register write, accesses outside known blocks with guest time, runs of polling over 1 ms, both
   cores' pc every 100 ms, watchdog resets. `-machine deaf=PART` (lcd, alnk, adc, p33, radio, trim, cache, core1,
-  tick, timers, usb, nor) makes one part never answer, for the hang table in blackbox-hardware.md.
+  tick, timers, usb, nor) makes one part never answer, to find which part a hang waits on.
   `QEMU_PEDAL_ARGS="..." tools/simulate.py ...` passes these through.
+- In a parallel pair that writes one register twice, the first instruction's result stays (a half write keeps the
+  load's other half), as recorded on the chip. Stock V23 depends on it: with the load winning, opening the DLY page
+  stored 0 into the output volume byte and the pedal went silent for good.
+- Recorded on the chip and now followed: `fmin`/`fmax` set the compare flags and pick a number over NaN, -0 below +0;
+  `ftof` of a NaN gives a quiet NaN with its sign; `rmw` register shifts use the count's low 8 bits; one `rep` runs at
+  most 32 times (from 32 up `(count & 31) + 1`, the rest stays in the register); `pop.srmask` (`E950`) decodes.
+- The firmware sign-extends the 24-bit RX word itself, so the codec model leaves the top byte zero.
+- AMP and CAB on stock V23 are models the PC editor writes into the USR flash bank (flash 0xBF000..0xFF000, magic
+  `AM2`/`AM3`/`AM4`/`CAB`/`LMT`); the update package does not carry them, so with that bank erased the AMP slot passes
+  the signal through unchanged and its Gain does nothing.
+- MASTER on V23: the firmware reads ADC channel 2 into a 0..100 value and posts a UI event for it, but the home page
+  drops that event and nothing in the audio path reads the value, so neither VOL nor the level follows it.
+
+## Sources
+
+- Fork: https://github.com/ghhccghk/qemu-pi32v2 (branch pi32v2).
+- Instruction table and the chip recordings (`hw/`): https://github.com/jvitkauskas/pi32v2-isa.
+- Disposition, the open BlackBox firmware, its board code and the package tools:
+  https://github.com/guysoft/disposition-mvave-blackbox-pedal. The chip key `0x980F` is in its
+  `vendor/platform/tools/blackbox_pkg.py`.
+- FM-1 emulator: https://github.com/joakimeriksson/fm1-emu. The boot trim `0xF80A` next to the chip key is in its
+  `crates/fm1-soc/src/fwsc.rs`.
+- felucca BSP (AC79 registers): https://github.com/hugelton/felucca-bsp.
