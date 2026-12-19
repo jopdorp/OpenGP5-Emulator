@@ -185,7 +185,28 @@ class QemuPedal:
         if w[:1] == ["peek"] and len(w) == 3: return f"peek {w[1]} {w[2]}"
 
 
-PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50"), "blackbox": QemuPedal("blackbox")}
+class NanoCore(QemuPedal):
+    """nanocore: <firmware> is an update package (.fmu), run on the nanocore QEMU machine (nanocore/build.sh builds
+    it); the SPI flash starts erased, or is FILE with --store FILE"""
+    def build(self, firmware, d, check, live):
+        sources, flags, libraries = front_end(live)
+        exe, image, self.flash = d / "sim", d / "nanocore.elf", d / "flash.bin"
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", *flags, *sources, str(HOST / "qemu_pedal.c"),
+                        str(HOST / "nanocore/nanocore.c"), *libraries, "-o", str(exe)], check=True)
+        subprocess.run([sys.executable, "-I", str(ROOT / "nanocore/fmu.py"), firmware, str(image)], check=True)
+        return exe, image, pathlib.Path(firmware).stem, f"nanocore {pathlib.Path(firmware).name}"
+
+    def args(self, a):
+        """NANOCORE_TRACE=FILE: the machine logs its bring-up there with guest time (every register write, the panel's
+        commands, the codec's registers, NOR commands, DMA tasks, register polls over 1 ms); NANOCORE_ABSENT=codec,...:
+        those parts never answer (codec flash spienc dma i2s lcd vblank gpai usb sid adcim ble)"""
+        trace, missing = os.environ.get("NANOCORE_TRACE"), os.environ.get("NANOCORE_ABSENT")
+        return ["-machine", f"flash={pathlib.Path(a.store or self.flash).resolve()}"] + \
+            (["-machine", "trace=on", "-d", "unimp", "-D", str(pathlib.Path(trace).resolve())] if trace else []) + \
+            (["-machine", f"absent={missing}"] if missing else [])
+
+
+PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50"), "blackbox": QemuPedal("blackbox"), "nanocore": NanoCore("nanocore")}
 
 
 def main():
