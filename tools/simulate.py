@@ -163,7 +163,29 @@ class OpenGP5:
         if w == ["storage", "changed"]: return "storage_changed"
 
 
-PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50")}
+class QemuPedal:
+    """blackbox: <firmware> is an update package (.fwsc) or an app.bin, run on the pedal's QEMU machine
+    (blackbox/build.sh builds it); platform/host/qemu_pedal.c drives it with the pedal's description"""
+    def __init__(self, name): self.name = name
+
+    def build(self, firmware, d, check, live):
+        sources, flags, libraries = front_end(live)
+        exe = d / "sim"
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", *flags, *sources, str(HOST / "qemu_pedal.c"),
+                        str(HOST / self.name / f"{self.name}.c"), *libraries, "-o", str(exe)], check=True)
+        image = d / "flash.bin"
+        self.base = subprocess.check_output([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)],
+                                            text=True).strip()
+        return exe, image, pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
+
+    def args(self, a): return ["-machine", f"app-base={self.base}"]
+
+    def script(self, w, line, bad):
+        """peek ADDR LEN: guest memory, printed"""
+        if w[:1] == ["peek"] and len(w) == 3: return f"peek {w[1]} {w[2]}"
+
+
+PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50"), "blackbox": QemuPedal("blackbox")}
 
 
 def main():
