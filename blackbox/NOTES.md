@@ -34,12 +34,20 @@
   tick, timers, usb, nor) makes one part never answer, to find which part a hang waits on.
   `QEMU_PEDAL_ARGS="..." tools/simulate.py ...` passes these through.
 - In a parallel pair that writes one register twice, the first instruction's result stays (a half write keeps the
-  load's other half), as recorded on the chip. Stock V23 depends on it: with the load winning, opening the DLY page
-  stored 0 into the output volume byte and the pedal went silent for good.
+  load's other half), as recorded on the chip for one-register writers and `li.half`. Stock V23 depends on it: with the
+  load winning, opening the DLY page stored 0 into the output volume byte and the pedal went silent for good. "Writes"
+  goes by what the first slot really writes (none for stores, branches and `cc.set`; both halves of a register pair
+  for the pair writers). The recordings only load into the first slot's own destination: a first slot with no
+  destination, or a pair writer against a load into its second register, is not recorded. On the chip `li.byte` and
+  `mov.half` are half writers too (pi32v2-isa hw/smk37-2026-12-10-fp-pairs); this machine has neither.
 - Recorded on the chip and now followed: `fmin`/`fmax` set the compare flags and pick a number over NaN, -0 below +0;
   `ftof` of a NaN gives a quiet NaN with its sign; `rmw` register shifts use the count's low 8 bits; one `rep` runs at
-  most 32 times (from 32 up `(count & 31) + 1`, the rest stays in the register); `pop.srmask` (`E950`) decodes.
-- The firmware sign-extends the 24-bit RX word itself, so the codec model leaves the top byte zero.
+  most 32 times on a register count (from 32 up `(count & 31) + 1`, the rest stays in the register; `rep.i` takes
+  1..32 as it is); `pop.srmask` (`E950`) decodes.
+- The firmware sign-extends the 24-bit RX word itself (`sextra` at `0x01C06F70` and `0x02028738`, read from the code,
+  not recorded), so the codec model leaves the top byte zero.
+- Not backed by any chip recording: `ldm`/`stm` register order, and a pair whose load post-increments a base register
+  the first slot also writes.
 - AMP and CAB on stock V23 are model data in the USR flash bank (flash 0xBF000..0xFF000, magic
   `AM2`/`AM3`/`AM4`/`CAB`/`LMT`); the update package does not carry them, so with that bank erased the AMP slot passes
   the signal through unchanged and its Gain does nothing.

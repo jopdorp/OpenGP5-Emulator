@@ -7,9 +7,10 @@ PIN=9d0e4ae2a9
 DIR=$HOME/.cache/blackbox-qemu
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$DIR"
-STAMP=$(cat "$HERE"/patches/*.patch | sha256sum | cut -c1-16)
+STAMP=$({ echo "$PIN"; cat "$HERE"/patches/*.patch; } | sha256sum | cut -c1-16)
 [ -d "$DIR/qemu" ] || git clone -q -b pi32v2 "$FORK" "$DIR/qemu"
 if [ "$(cat "$DIR/patches.stamp" 2>/dev/null)" != "$STAMP" ]; then
+    git -C "$DIR/qemu" am --abort 2>/dev/null || true
     git -C "$DIR/qemu" checkout -q -B blackbox "$PIN"
     git -C "$DIR/qemu" am -q "$HERE"/patches/*.patch
     echo "$STAMP" > "$DIR/patches.stamp"

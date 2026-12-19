@@ -71,24 +71,28 @@ struct pedal *pedal_create(const char *image, int argc, char **argv)
     snprintf(binary, sizeof binary, "%s%s", strncmp(qemu_pedal.binary, "~/", 2) ? "" : home,
              qemu_pedal.binary + (strncmp(qemu_pedal.binary, "~/", 2) ? 0 : 1));
 
-    while (qemu_pedal.args[nargs]) nargs++;
-    char **qargv = calloc(1 + nargs + 11 + argc + 1, sizeof *qargv);
-    qargv[n++] = binary;
-    for (const char *const *a = qemu_pedal.args; *a; a++) qargv[n++] = (char *)*a;
     const char *fixed[] = { "-machine", link, "-kernel", image, "-display", "none", "-monitor", "none",
                             "-serial", "none", "-nodefaults" };
+    while (qemu_pedal.args[nargs]) nargs++;
+    char **qargv = calloc(1 + nargs + sizeof fixed / sizeof *fixed + argc + 1, sizeof *qargv);
+    qargv[n++] = binary;
+    for (const char *const *a = qemu_pedal.args; *a; a++) qargv[n++] = (char *)*a;
     for (unsigned i = 0; i < sizeof fixed / sizeof *fixed; i++) qargv[n++] = (char *)fixed[i];
     for (int i = 0; i < argc; i++) qargv[n++] = argv[i];
     if (bind(listener, (struct sockaddr *)&addr, sizeof addr) || listen(listener, 1)) perror("pedal link");
     else if ((p->pid = fork()) < 0) perror("fork");
     else if (!p->pid) {
+        close_range(3, ~0U, 0);                 /* QEMU must not hold JACK's or the link's descriptors */
         execv(binary, qargv);
         perror(binary);
         _exit(127);
     }
     free(qargv);
     wait.fd = listener;
-    p->fd = p->pid > 0 && poll(&wait, 1, 30000) == 1 ? accept4(listener, NULL, NULL, SOCK_CLOEXEC) : -1;
+    for (int i = 0; p->pid > 0 && p->fd < 0 && i < 300; i++) {    /* up to 30 s, but not after QEMU died */
+        if (poll(&wait, 1, 100) == 1) p->fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        else if (waitpid(p->pid, NULL, WNOHANG) == p->pid) p->pid = -1;
+    }
     close(listener);
     unlink(addr.sun_path);
     rmdir(dir);

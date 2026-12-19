@@ -1,0 +1,125 @@
+From 53c32fc61de198b2ed9ee746fa528a63f8682e01 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 14:38:11 +0100
+Subject: [PATCH 11/12] target/pi32v2: judge a pair's overlap by what the first
+ slot writes, cap only register rep counts
+
+Stores, branches and cc.set write nothing, pair writers write two registers. An immediate rep takes 1..32 as it is.
+---
+ target/pi32v2/decode.c    |  2 +-
+ target/pi32v2/translate.c | 66 +++++++++++++++++++++++++++++++++------
+ 2 files changed, 57 insertions(+), 11 deletions(-)
+
+diff --git a/target/pi32v2/decode.c b/target/pi32v2/decode.c
+index 9bb5fb4935..07470f3137 100644
+--- a/target/pi32v2/decode.c
++++ b/target/pi32v2/decode.c
+@@ -1844,7 +1844,7 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+         if (encoding->length == 2) {
+             insn.rd = first & 7;
+             insn.rs = mid;
+-            insn.imm = low ? low : 32;
++            insn.imm = low;
+         } else {
+             if (words[1] & 0x0200) {
+                 insn.op = PI32V2_ILLEGAL;
+diff --git a/target/pi32v2/translate.c b/target/pi32v2/translate.c
+index 6a22c79102..6872d16862 100644
+--- a/target/pi32v2/translate.c
++++ b/target/pi32v2/translate.c
+@@ -398,6 +398,49 @@ static void gen_pair_second(PI32V2Insn b, TCGv_i32 *value, TCGv_i32 *base)
+     }
+ }
+ 
++/* The general registers the first slot of a parallel pair writes, as a mask. */
++static unsigned pair_first_writes(PI32V2Insn a)
++{
++    switch (a.op) {
++    case PI32V2_ZERO_PAIR:
++    case PI32V2_MOV_PAIR:
++    case PI32V2_MUL_PAIR:
++    case PI32V2_MADD_PAIR:
++    case PI32V2_DIV_U_PAIR:
++    case PI32V2_DIV_S_PAIR:
++    case PI32V2_SHIFT_PAIR_IMM:
++    case PI32V2_SHIFT_PAIR_REG:
++        return 3u << a.rd;
++    case PI32V2_LD_W_POST:
++    case PI32V2_LD_HU_POST:
++    case PI32V2_LD_BU_POST:
++        return BIT(a.rd) | BIT(a.rs);
++    case PI32V2_LDST_PI:
++        return BIT(a.rs) | (a.extra & 1 ? 0 : BIT(a.rd));
++    case PI32V2_ST_W_POST:
++    case PI32V2_ST_H_POST:
++    case PI32V2_ST_B_POST:
++    case PI32V2_CLI_R:
++        return BIT(a.rs);
++    case PI32V2_POP_PC:
++    case PI32V2_POP_PC_ONLY:
++    case PI32V2_POP_RETS_REGS:
++        return a.rs >= a.rd ? MAKE_64BIT_MASK(a.rd, a.rs + 1 - a.rd) : 0;
++    case PI32V2_POP_REGMASK:
++        return a.extra & MAKE_64BIT_MASK(0, PI32V2_NUM_REGS);
++    case PI32V2_RTS: case PI32V2_RTI: case PI32V2_IDLE: case PI32V2_GOTO_R: case PI32V2_CALL_R:
++    case PI32V2_TBB: case PI32V2_TBH: case PI32V2_PUSH_RETS: case PI32V2_PUSH_RETS_ONLY:
++    case PI32V2_PUSH_REGS: case PI32V2_PUSH_SPECIAL: case PI32V2_POP_RETS_ONLY: case PI32V2_POP_SPECIAL:
++    case PI32V2_CSYNC: case PI32V2_NOP: case PI32V2_LOCKSET: case PI32V2_LOCKCLR: case PI32V2_SEVL:
++    case PI32V2_SEVG: case PI32V2_WFE: case PI32V2_TESTSET_B: case PI32V2_CLI: case PI32V2_STI:
++    case PI32V2_STI_R: case PI32V2_SET_ICFG: case PI32V2_SET_SP: case PI32V2_MOVE_STACK:
++    case PI32V2_MOV_SR_R: case PI32V2_CC_SET: case PI32V2_REP:
++        return 0;
++    default:
++        return BIT(a.rd);
++    }
++}
++
+ static void pi32v2_tr_noop(DisasContextBase *db, CPUState *cs)
+ {
+ }
+@@ -2348,21 +2391,24 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         break;
+     }
+     case PI32V2_REP: {
+-        TCGv_i32 count = insn.rs == 0xff ? tcg_constant_i32(insn.extra) : regs[insn.rs];
+-
+         uint32_t body = start + 2;     /* fused rep forms may claim a longer length */
+ 
+-        /* one rep runs at most 32 times: from 32 up, (count & 31) + 1, and the register keeps the rest */
+-        tcg_gen_andi_i32(rep_left, count, 31);
+-        tcg_gen_addi_i32(rep_left, rep_left, 1);
+-        tcg_gen_movcond_i32(TCG_COND_LTU, rep_left, count, tcg_constant_i32(32), count, rep_left);
++        if (insn.rs == 0xff) {
++            tcg_gen_movi_i32(rep_left, insn.extra);
++        } else {
++            /* pi32v2-isa hw/fm1-2026-11-15-excprobe g4/g5: a register count runs at most 32 times,
++             * from 32 up (count & 31) + 1, and the register keeps the rest */
++            TCGv_i32 count = regs[insn.rs];
++
++            tcg_gen_andi_i32(rep_left, count, 31);
++            tcg_gen_addi_i32(rep_left, rep_left, 1);
++            tcg_gen_movcond_i32(TCG_COND_LTU, rep_left, count, tcg_constant_i32(32), count, rep_left);
++            tcg_gen_sub_i32(count, count, rep_left);
++        }
+         tcg_gen_movi_i32(rep_start, body);
+         tcg_gen_movi_i32(rep_end, body + insn.imm);
+         tcg_gen_movcond_i32(TCG_COND_EQ, pc, rep_left, tcg_constant_i32(0),
+                             tcg_constant_i32(body + insn.imm), tcg_constant_i32(body));
+-        if (insn.rs != 0xff) {
+-            tcg_gen_sub_i32(regs[insn.rs], regs[insn.rs], rep_left);
+-        }
+         goto finish;
+     }
+     case PI32V2_STI_R:
+@@ -2536,7 +2582,7 @@ finish:
+     if (second_value && second.rd == insn.rd && insn.op == PI32V2_LI_HALF) {
+         tcg_gen_deposit_i32(regs[insn.rd], second_value, tcg_constant_i32(insn.imm),
+                             insn.extra ? 16 : 0, 16);
+-    } else if (second_value && second.rd != insn.rd) {
++    } else if (second_value && !(pair_first_writes(insn) & BIT(second.rd))) {
+         tcg_gen_mov_i32(regs[second.rd], second_value);
+     }
+     if (remaining) {
+-- 
+2.53.0
+
