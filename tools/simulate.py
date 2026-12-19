@@ -24,7 +24,7 @@ folder elsewhere (it needs a firmware.json).
   --seconds S     how long (default: the input's length; 4 s for the tone)
   --shots DIR     where screens go (default build/sim/<firmware>/); the screen at the end is end.png
   --control ACTION  a script action at the start, e.g. --control "knob 128" (the volume knob; it starts at 255)
-  --store FILE    gp5, gp50: keep the firmware's saved settings in FILE between runs (default: start empty every time)
+  --store FILE    gp5, gp50, nanocore: keep the firmware's saved settings in FILE between runs (default: start empty every time)
   --files DIR     gp5, gp50: the firmware's files (gp5_file): every file in DIR, by its name
   --check         build with the address and undefined-behaviour checkers: a crash or a bad memory access stops
                   with the line it happened on (slower)
@@ -173,10 +173,13 @@ class QemuPedal:
         exe = d / "sim"
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", *flags, *sources, str(HOST / "qemu_pedal.c"),
                         str(HOST / self.name / f"{self.name}.c"), *libraries, "-o", str(exe)], check=True)
+        return exe, self.image(firmware, d), pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
+
+    def image(self, firmware, d):
         image = d / "flash.bin"
         self.base = subprocess.check_output([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)],
                                             text=True).strip()
-        return exe, image, pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
+        return image
 
     def args(self, a): return ["-machine", f"app-base={self.base}"]
 
@@ -188,13 +191,10 @@ class QemuPedal:
 class NanoCore(QemuPedal):
     """nanocore: <firmware> is an update package (.fmu), run on the nanocore QEMU machine (nanocore/build.sh builds
     it); the SPI flash starts erased, or is FILE with --store FILE"""
-    def build(self, firmware, d, check, live):
-        sources, flags, libraries = front_end(live)
-        exe, image, self.flash = d / "sim", d / "nanocore.elf", d / "flash.bin"
-        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", *flags, *sources, str(HOST / "qemu_pedal.c"),
-                        str(HOST / "nanocore/nanocore.c"), *libraries, "-o", str(exe)], check=True)
+    def image(self, firmware, d):
+        image, self.flash = d / "nanocore.elf", d / "flash.bin"
         subprocess.run([sys.executable, "-I", str(ROOT / "nanocore/fmu.py"), firmware, str(image)], check=True)
-        return exe, image, pathlib.Path(firmware).stem, f"nanocore {pathlib.Path(firmware).name}"
+        return image
 
     def args(self, a):
         """NANOCORE_TRACE=FILE: the machine logs its bring-up there with guest time (every register write, the panel's
