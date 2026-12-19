@@ -84,6 +84,29 @@ boot (trace): ROM 0 ms, banner, SFUD JEDEC and SFDP probes, FIT config read at 3
 application entry at 4.25 ms, boot counter 1 written at 3.5 ms and cleared by the application at 5777 ms. The
 passthrough check passes booted this way (delay 160, gain 0.499999, error 1 LSB).
 
+Reset: a watchdog reset is a system reset, not an exit. It restarts at the ROM stub with a0 marked warm, WRI
+RST_FLAG bit 10 set (write 1 to clear; a power-on leaves it 0, which hal_wri reads as POR), the RTC page kept, every
+other register page zeroed and the interrupt controller's enables and pending bits cleared (the CLIC model has no reset
+of its own; left alone, the application's enabled USB interrupt traps the first stage at its first USB event). RAM
+keeps its contents, as on the chip, where only the power cut loses it; the ROM stub reloads the first stage over it.
+A power cut is the emulator process ending: NOR and FLASH.rtc keep what was written, byte by byte.
+
+Restart into update (run 2026-12-19): stock 1.2 enumerates as 33c3:1301 'Ember' 'Nanocore'; the SysEx on its MIDI OUT
+endpoint 3 at 7035 ms gives a watchdog reset at 7041 ms, the first stage prints "nanocore: reboot reason 5, USB
+upgrade" and tools/usbhost.py then sees 33c3:6677 'Artinchip Device', one vendor interface ff/ff with bulk 0x81 and
+0x02 (512 bytes). The first stage's USB driver runs the controller in slave mode (CPU FIFOs, INIT bit 11 clear), which
+the machine now models next to the application's DMA mode: one packet in each FIFO, GRXSTSP pops the RX status and
+raises that endpoint's OUT interrupt, an IN token with the TX FIFO empty NAKs and sets ITTXFE (the driver waits for
+it), RXFLVL and NPTXFE follow the FIFOs.
+
+Boot counter, who does what: our first stage adds one at every start (cold or warm) before it loads os, and the
+application clears it once the boot is confirmed (5777 ms) and on a deliberate power-off; it never adds. A start that
+finds three unconfirmed starts runs the upgrade instead and resets the count. Run: three power-ons cut at 40 s
+real (about 1 s guest) left the count at 1, 2, 3; the fourth printed "nanocore: three unconfirmed starts, USB upgrade"
+and enumerated as 33c3:6677. So three interrupted starts end in update mode at the next power-on. The counting is
+ours, inferred from the application's side of it (magic, check byte, two-bit count); the pedal's first stage may
+count differently.
+
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 
 1. 3 ms: ADC calibration (ADCIM CALCSR busy must clear; no timeout, the watchdog is not armed yet), then the SID/eFuse
