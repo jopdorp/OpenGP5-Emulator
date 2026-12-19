@@ -1,0 +1,539 @@
+From ce3cdab86968326129ec068e2e26e4b51050891a Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 10:19:46 +0100
+Subject: [PATCH 4/7] target/pi32v2: run the stock BlackBox firmware's
+ instructions
+
+rep loops, post-increment loads and stores, read-modify-write memory ops, float compares, user/supervisor stacks.
+---
+ target/pi32v2/cpu.c       |  25 ++++--
+ target/pi32v2/cpu.h       |   4 +-
+ target/pi32v2/decode.c    |  87 +++++++++++++++++++--
+ target/pi32v2/decode.h    |   3 +-
+ target/pi32v2/translate.c | 158 ++++++++++++++++++++++++++++++++++++--
+ 5 files changed, 254 insertions(+), 23 deletions(-)
+
+diff --git a/target/pi32v2/cpu.c b/target/pi32v2/cpu.c
+index 5ca9f85579..df147915f3 100644
+--- a/target/pi32v2/cpu.c
++++ b/target/pi32v2/cpu.c
+@@ -37,7 +37,8 @@ static TCGTBCPUState pi32v2_tb_state(CPUState *cs)
+ {
+     CPUArchState *env = cpu_env(cs);
+ 
+-    return (TCGTBCPUState){ .pc = env->pc, .flags = env->if_state };
++    return (TCGTBCPUState){ .pc = env->pc, .flags = env->if_state,
++                             .cs_base = env->rep_left ? env->rep_end : 0 };
+ }
+ 
+ static void pi32v2_restore_state(CPUState *cs, const TranslationBlock *tb,
+@@ -193,6 +194,11 @@ uint32_t HELPER(pi32v2_fp32_branch)(uint32_t op, uint32_t left,
+         return relation == float_relation_greater;
+     case PI32V2_BFULE_RR:
+         return relation != float_relation_greater;
++    case PI32V2_BFUGT_RR:
++        return relation == float_relation_greater ||
++               relation == float_relation_unordered;
++    case PI32V2_BFLE_RR:
++        return relation == float_relation_less || relation == float_relation_equal;
+     default:
+         g_assert_not_reached();
+     }
+@@ -234,7 +240,7 @@ static bool pi32v2_exec_interrupt(CPUState *cs, int interrupt_request)
+     int irq;
+ 
+     if (!(interrupt_request & CPU_INTERRUPT_HARD) || !pi32v2_has_work(cs) ||
+-        !cpu->pending_irq || env->if_state) {
++        !cpu->pending_irq || env->if_state || env->rep_left) {
+         return false;
+     }
+     irq = cpu->pending_irq(cpu->irq_opaque);
+@@ -247,9 +253,11 @@ static bool pi32v2_exec_interrupt(CPUState *cs, int interrupt_request)
+         cpu_abort(cs, "PI32V2 invalid IRQ %d vector 0x%08" PRIx32, irq, vector);
+     }
+     env->reti = env->pc;
++    env->irq_from_user = env->task_stack_active;
+     if (env->task_stack_active) {
+         env->usp = env->sp;
+         env->sp = env->ssp;
++        env->task_stack_active = false;
+     }
+     env->irq_saved_gates = env->icfg & PI32V2_ICFG_GATES;
+     env->icfg &= ~PI32V2_ICFG_GATES;
+@@ -260,15 +268,18 @@ static bool pi32v2_exec_interrupt(CPUState *cs, int interrupt_request)
+ 
+ void HELPER(pi32v2_rti)(CPUArchState *env)
+ {
++    /* back to the mode the interrupt came from; with none in progress, user
++     * mode (the stock RTOS starts its first task that way) */
++    bool to_user = !env->in_irq || env->irq_from_user;
++
+     env->pc = env->reti;
+     if (env->in_irq) {
+-        if (env->task_stack_active) {
+-            env->sp = env->usp;
+-        }
+         env->icfg = (env->icfg & ~PI32V2_ICFG_GATES) | env->irq_saved_gates;
+         env->in_irq = false;
+-    } else if (env->ssp) {
+-        /* The SDK starts its first task by loading a frame and executing RTI. */
++    }
++    if (to_user && !env->task_stack_active) {
++        env->ssp = env->sp;
++        env->sp = env->usp;
+         env->task_stack_active = true;
+     }
+ }
+diff --git a/target/pi32v2/cpu.h b/target/pi32v2/cpu.h
+index 791ba82772..03d788f0c8 100644
+--- a/target/pi32v2/cpu.h
++++ b/target/pi32v2/cpu.h
+@@ -40,8 +40,10 @@ struct CPUArchState {
+     uint32_t if_state;  /* Remaining then units above the two else-count bits. */
+     uint32_t reti;
+     uint32_t irq_saved_gates;
++    uint32_t rep_start, rep_end, rep_left;  /* hardware loop: body, count */
+     bool in_irq;
+-    bool task_stack_active;
++    bool task_stack_active;  /* user mode: sp is the task's, ssp the interrupts' */
++    bool irq_from_user;
+ };
+ 
+ struct ArchCPU {
+diff --git a/target/pi32v2/decode.c b/target/pi32v2/decode.c
+index 1bf7e728f2..5b8f4024ea 100644
+--- a/target/pi32v2/decode.c
++++ b/target/pi32v2/decode.c
+@@ -69,6 +69,10 @@ static const struct PI32V2Encoding {
+     { 0xfff0, 0x0430, PI32V2_POP_RETS_REGS, 2 },
+     { 0xe088, 0xa080, PI32V2_LSR, 2 },
+     { 0xe088, 0xa088, PI32V2_ASR, 2 },
++    { 0xe088, 0xa008, PI32V2_SAT_LSL, 2 },
++    { 0xff88, 0x1a08, PI32V2_SAT_LSL_RRR, 2 },
++    { 0xff88, 0x1a88, PI32V2_ASR_RRR, 2 },
++    { 0xffff, 0xe8d1, PI32V2_POP_REGMASK, 4 },
+     { 0xfff0, 0xe1a0, PI32V2_INSERT, 4 },
+     { 0xfff0, 0xf1a0, PI32V2_INSERT_LD_BU_PAR, 6 },
+     { 0xffc0, 0xea40, PI32V2_ST_W_IMM, 4 },
+@@ -550,7 +554,7 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+         }
+         /* fall through */
+     case PI32V2_PUSH_REGMASK:
+-        insn.imm = first & 1;
++        insn.imm = first == 0xe8d1 ? 2 : first & 1;     /* 1 pc (pop) or rets (push), 2 rets */
+         insn.extra = words[1];
+         break;
+     case PI32V2_CLZ:
+@@ -747,6 +751,15 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+             case PI32V2_IF_NE_RR:
+                 insn.op = PI32V2_IFF_UNE_RR;
+                 break;
++            case PI32V2_IF_GT_RR:
++            case PI32V2_IF_LE_RR:
++            case PI32V2_IFS_GE_RR:
++            case PI32V2_IFS_LT_RR:
++                insn.imm = insn.op == PI32V2_IF_GT_RR ? PI32V2_BFUGT_RR :
++                           insn.op == PI32V2_IF_LE_RR ? PI32V2_BFLE_RR :
++                           insn.op == PI32V2_IFS_GE_RR ? PI32V2_BFGE_RR : PI32V2_BFULT_RR;
++                insn.op = PI32V2_IFF_RR;
++                break;
+             default:
+                 insn.op = PI32V2_ILLEGAL;
+                 break;
+@@ -924,7 +937,7 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+         if (encoding->length == 6) {
+             unsigned suffix = words[2] & 0xe088;
+             unsigned stack_suffix = words[2] & 0xe0d0;
+-            bool stack_word = insn.op == PI32V2_SMAX_RRR && signed_op &&
++            bool stack_word = signed_op &&
+                               (stack_suffix == 0x2000 || stack_suffix == 0x2080);
+ 
+             if ((words[1] & 0xe) ||
+@@ -1503,6 +1516,8 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+                 if (form == 0) {
+                     insn.op = PI32V2_BLT_RR;
+                 }
++            } else if ((first == 0xff48 || first == 0xff49) && (words[1] & 0xff) == 0x80) {
++                insn.op = first == 0xff48 ? PI32V2_BFUGT_RR : PI32V2_BFLE_RR;
+             } else if (first >= 0xff4a && first <= 0xff4d) {
+                 static const PI32V2Opcode float_ops[] = {
+                     PI32V2_BFGE_RR, PI32V2_BFULT_RR,
+@@ -1540,6 +1555,24 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+             case PI32V2_BLES_RR:
+                 insn.op = PI32V2_BFULE_RR;
+                 break;
++            case PI32V2_BLT_RR:
++                insn.op = PI32V2_BFLT_RR;
++                break;
++            case PI32V2_BGT_RR:
++                insn.op = PI32V2_BFUGT_RR;
++                break;
++            case PI32V2_BLE_RR:
++                insn.op = PI32V2_BFLE_RR;
++                break;
++            case PI32V2_BGES_RR:
++                insn.op = PI32V2_BFGE_RR;
++                break;
++            case PI32V2_BLTS_RR:
++                insn.op = PI32V2_BFULT_RR;
++                break;
++            case PI32V2_BGTS_RR:
++                insn.op = PI32V2_BFGT_RR;
++                break;
+             default:
+                 insn.op = PI32V2_ILLEGAL;
+                 break;
+@@ -1810,7 +1843,7 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+         if (encoding->length == 2) {
+             insn.rd = first & 7;
+             insn.rs = mid;
+-            insn.imm = low;
++            insn.imm = low ? low : 32;
+         } else {
+             if (words[1] & 0x0200) {
+                 insn.op = PI32V2_ILLEGAL;
+@@ -2272,6 +2305,7 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+     case PI32V2_IFF_UNE_RR:
+     case PI32V2_IFF_GT_RR:
+     case PI32V2_IFF_LT_RR:
++    case PI32V2_IFF_RR:
+     case PI32V2_ADD_RRR_ST_W_PAR:
+     case PI32V2_AND_IMM_LD_W_PAR:
+     case PI32V2_OR_IMM_LD_BU_PAR:
+@@ -2353,14 +2387,53 @@ static PI32V2Insn decode_family(const uint16_t *words)
+         insn.rs = first & 15;
+         insn.rd = (first >> 4) & 7;    /* bit 2 pre, bit 1 store, bit 0 write back */
+         insn.extra = words[1];
+-    } else if ((first & 0xfffc) == 0xed58 && (words[1] & 1)) {
+-        insn.op = PI32V2_ST_H_PRE;
++    } else if ((first & 0xfff8) == 0xed58 && ((first & 4) ? !(words[1] & 1) : (words[1] & 1))) {
++        insn.op = first & 4 ? PI32V2_LD_HS_PRE : PI32V2_ST_H_PRE;
+         insn.rd = words[1] >> 12;
+         insn.rs = (words[1] >> 4) & 15;
+         insn.imm = signed_field(((first & 3) << 7) | ((words[1] >> 5) & 0x78) |
+                                 ((words[1] >> 1) & 7), 9) * 2;
+-    } else if ((first & 0xfff0) == 0x0230 || (first == 0xe870 && !words[1])) {
+-        insn.op = PI32V2_NOP;          /* flushinv, trigger */
++    } else if ((first & 0xffc0) == 0x0200 || (first == 0xe870 && !words[1])) {
++        insn.op = PI32V2_NOP;          /* pfetch, iflush, flush, flushinv, trigger */
++    } else if (first >= 0x0800 && first < 0x1400) {
++        insn.op = PI32V2_LDST_PI;      /* d = [b++=i]: w 0x08, h 0x0c, b 0x10; bit 3 stores */
++        insn.rd = first & 7;
++        insn.rs = (first >> 4) & 7;
++        insn.imm = 8 + ((first >> 7) & 7);
++        insn.extra = (first >> 10) << 1 | ((first >> 3) & 1);
++    } else if ((first & 0xff00) == 0x0300 || (first & 0xe00f) == 0x8000) {
++        insn.op = PI32V2_REP;          /* body bytes in imm; count in a register or extra */
++        insn.imm = ((first >> 4) & 15) * 2 + 2;
++        insn.rs = first & 0x8000 ? 0xff : first & 15;
++        insn.extra = ((first >> 8) & 31) + 1;
++    } else if ((first & 0xffe0) == 0x00e0) {
++        insn.op = first & 0x10 ? PI32V2_STI_R : PI32V2_CLI_R;
++        insn.rs = first & 15;
++    } else if ((first & 0xfffe) == 0x1400) {
++        insn.op = PI32V2_CC_SET;
++        insn.imm = first & 1;
++    } else if ((first & 0xfff0) == 0xe860 && (0x7150 >> (first & 15) & 1)) {
++        static const uint8_t base[16] = { [4] = 0, [6] = 4, [8] = 8, [12] = 12, [13] = 12, [14] = 12 };
++
++        insn.op = PI32V2_RMW;          /* [r+n] op= s, a register, a bit or a shift */
++        insn.rd = words[1] >> 12;
++        insn.imm = signed_field((words[1] >> 2) & 63, 6) * 4;
++        insn.extra = base[first & 15] + (words[1] & 3);
++        insn.rs = (first & 0xe) == 0xc ? ((first & 1) << 4 | ((words[1] >> 8) & 15)) : (words[1] >> 8) & 15;
++        if ((first & 0xe) == 0xc) {
++            insn.extra |= 0x100;       /* rs is the count, 0 meaning 32 */
++        }
++    } else if ((first & 0xfffe) == 0xe438 && !(words[1] & 7)) {
++        insn.op = PI32V2_ADD_SAT;      /* rd = rs +/- rt, (usat) or (ssat) */
++        insn.rd = words[1] >> 12;
++        insn.rs = (words[1] >> 4) & 15;
++        insn.imm = (words[1] >> 8) & 15;
++        insn.extra = (first & 1) | (words[1] & 8) >> 2;
++    } else if ((first & 0xffe0) == 0xe000) {
++        insn.op = PI32V2_LI_HALF;
++        insn.rd = first & 15;
++        insn.imm = words[1];
++        insn.extra = first & 0x10;
+     } else if (first == 0xe958) {
+         insn.op = PI32V2_PUSH_SPECIAL; /* push.srmask */
+         insn.extra = words[1];
+diff --git a/target/pi32v2/decode.h b/target/pi32v2/decode.h
+index 3a5fa88db2..2bbfbc71e9 100644
+--- a/target/pi32v2/decode.h
++++ b/target/pi32v2/decode.h
+@@ -202,7 +202,7 @@ typedef enum PI32V2Opcode {
+     PI32V2_B_CMP_IMM,
+     PI32V2_LDM_STM,
+     PI32V2_ST_H_PRE,
+-    PI32V2_MOV_SR_R,
++    PI32V2_MOV_SR_R, PI32V2_LDST_PI, PI32V2_REP, PI32V2_STI_R, PI32V2_CLI_R, PI32V2_CC_SET, PI32V2_RMW, PI32V2_ADD_SAT, PI32V2_LI_HALF,
+     PI32V2_CALL_R,
+     PI32V2_ADD_S14_LD_PAR,
+     PI32V2_BNE_MODIMM,
+@@ -376,6 +376,7 @@ typedef enum PI32V2Opcode {
+     PI32V2_LD_HS_PRE_REG,
+     PI32V2_ADD_RRR_LD_BU_POST_PAR,
+     PI32V2_ADD_RRR_ST_H_PAR,
++    PI32V2_BFUGT_RR, PI32V2_BFLE_RR, PI32V2_IFF_RR, PI32V2_LD_HS_PRE,
+ } PI32V2Opcode;
+ 
+ typedef enum PI32V2PairShift {
+diff --git a/target/pi32v2/translate.c b/target/pi32v2/translate.c
+index f38b2c14f8..d2d973e819 100644
+--- a/target/pi32v2/translate.c
++++ b/target/pi32v2/translate.c
+@@ -13,7 +13,7 @@
+ #undef HELPER_H
+ 
+ static TCGv_i32 regs[PI32V2_NUM_REGS];
+-static TCGv_i32 pc, rets, reti, flags, sp, ssp, usp, icfg, cnum, if_state;
++static TCGv_i32 pc, rets, reti, flags, sp, ssp, usp, icfg, cnum, if_state, rep_start, rep_end, rep_left;
+ 
+ static TCGv_i32 gen_nz(TCGv_i32 result)
+ {
+@@ -449,6 +449,7 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+     if (insn.op == PI32V2_PAIR) {
+         second = pi32v2_decode((uint16_t[3]){ insn.extra });
+         gen_pair_second(second, &second_value, &second_base);
++        length = pi32v2_insn_length(insn.imm);    /* the first slot's own length */
+         insn = pi32v2_decode((uint16_t[3]){ insn.imm, insn.imm >> 16 });
+     }
+     switch (insn.op) {
+@@ -474,6 +475,7 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+     case PI32V2_IFF_UNE_RR:
+     case PI32V2_IFF_GT_RR:
+     case PI32V2_IFF_LT_RR:
++    case PI32V2_IFF_RR:
+     case PI32V2_IFS_GE_RR:
+     case PI32V2_IFS_LT_RR:
+     case PI32V2_IFS_GT_RR:
+@@ -530,10 +532,13 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         }
+         if (insn.op == PI32V2_IFF_UGE_RR || insn.op == PI32V2_IFF_ULE_RR ||
+             insn.op == PI32V2_IFF_EQ_RR || insn.op == PI32V2_IFF_UNE_RR ||
+-            insn.op == PI32V2_IFF_GT_RR || insn.op == PI32V2_IFF_LT_RR) {
+-            PI32V2Opcode predicate;
++            insn.op == PI32V2_IFF_GT_RR || insn.op == PI32V2_IFF_LT_RR ||
++            insn.op == PI32V2_IFF_RR) {
++            PI32V2Opcode predicate = insn.imm;
+ 
+             switch (insn.op) {
++            case PI32V2_IFF_RR:
++                break;
+             case PI32V2_IFF_UGE_RR:
+                 predicate = PI32V2_BFUGE_RR;
+                 break;
+@@ -874,6 +879,10 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+     case PI32V2_POP_REGMASK: {
+         unsigned offset = 0;
+ 
++        if (insn.imm == 2) {
++            gen_pop_return(insn.extra, rets);
++            break;
++        }
+         if (insn.imm) {
+             gen_pop_return(insn.extra, pc);
+             goto finish;
+@@ -1248,6 +1257,7 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         break;
+     case PI32V2_LD_W_PRE:
+     case PI32V2_LD_HU_PRE:
++    case PI32V2_LD_HS_PRE:
+     case PI32V2_ST_W_PRE:
+     case PI32V2_ST_B_PRE:
+     case PI32V2_LD_W_PRE_REG:
+@@ -1260,8 +1270,8 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+             tcg_gen_addi_i32(addr, regs[insn.rs], insn.imm);
+         }
+         if (insn.op == PI32V2_LD_W_PRE_REG || insn.op == PI32V2_LD_W_PRE ||
+-            insn.op == PI32V2_LD_HU_PRE) {
+-            MemOp op = insn.op == PI32V2_LD_HU_PRE ? MO_LEUW : MO_LEUL;
++            insn.op == PI32V2_LD_HU_PRE || insn.op == PI32V2_LD_HS_PRE) {
++            MemOp op = insn.op == PI32V2_LD_HU_PRE ? MO_LEUW : insn.op == PI32V2_LD_HS_PRE ? MO_LESW : MO_LEUL;
+ 
+             gen_load_pre(insn, addr, op);
+             break;
+@@ -2153,6 +2163,8 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+     case PI32V2_BFULT_RR:
+     case PI32V2_BFGT_RR:
+     case PI32V2_BFULE_RR:
++    case PI32V2_BFUGT_RR:
++    case PI32V2_BFLE_RR:
+     case PI32V2_BLE_RR:
+     case PI32V2_BLES_RR:
+     case PI32V2_BLTS_RR:
+@@ -2198,6 +2210,8 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         case PI32V2_BFULT_RR:
+         case PI32V2_BFGT_RR:
+         case PI32V2_BFULE_RR:
++        case PI32V2_BFUGT_RR:
++        case PI32V2_BFLE_RR:
+             value = tcg_temp_new_i32();
+             gen_helper_pi32v2_fp32_branch(value, tcg_constant_i32(insn.op),
+                                          regs[insn.rd], regs[insn.rs]);
+@@ -2284,6 +2298,126 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+                             tcg_constant_i32(next));
+         goto finish;
+     }
++    case PI32V2_LDST_PI: {
++        static const MemOp size[] = { [2] = MO_LEUL, [3] = MO_LEUW, [4] = MO_UB };
++
++        if (insn.extra & 1) {
++            tcg_gen_qemu_st_i32(regs[insn.rd], regs[insn.rs], 0, size[insn.extra >> 1]);
++        } else {
++            tcg_gen_qemu_ld_i32(regs[insn.rd], regs[insn.rs], 0, size[insn.extra >> 1]);
++        }
++        if (insn.extra & 1 || insn.rd != insn.rs) {
++            tcg_gen_add_i32(regs[insn.rs], regs[insn.rs], regs[insn.imm]);
++        }
++        break;
++    }
++    case PI32V2_REP: {
++        TCGv_i32 count = insn.rs == 0xff ? tcg_constant_i32(insn.extra) : regs[insn.rs];
++
++        uint32_t body = start + 2;     /* fused rep forms may claim a longer length */
++
++        tcg_gen_mov_i32(rep_left, count);
++        tcg_gen_movi_i32(rep_start, body);
++        tcg_gen_movi_i32(rep_end, body + insn.imm);
++        tcg_gen_movcond_i32(TCG_COND_EQ, pc, rep_left, tcg_constant_i32(0),
++                            tcg_constant_i32(body + insn.imm), tcg_constant_i32(body));
++        if (insn.rs != 0xff) {
++            tcg_gen_movi_i32(regs[insn.rs], 0);
++        }
++        goto finish;
++    }
++    case PI32V2_STI_R:
++    case PI32V2_CLI_R: {
++        TCGv_i32 old = tcg_temp_new_i32();
++
++        tcg_gen_mov_i32(old, icfg);
++        tcg_gen_andi_i32(icfg, icfg, ~PI32V2_ICFG_IRQ_ENABLE);
++        if (insn.op == PI32V2_STI_R) {
++            tcg_gen_andi_i32(old, regs[insn.rs], PI32V2_ICFG_IRQ_ENABLE);
++            tcg_gen_or_i32(icfg, icfg, old);
++        } else {
++            tcg_gen_mov_i32(regs[insn.rs], old);
++        }
++        break;
++    }
++    case PI32V2_RMW: {
++        TCGv_i32 addr = tcg_temp_new_i32(), v = tcg_temp_new_i32();
++        TCGv_i32 n = insn.extra & 0x100 ? tcg_constant_i32(insn.rs ? insn.rs : 32) : regs[insn.rs];
++        TCGv_i32 bit = tcg_temp_new_i32();
++        TCGv_i64 w = tcg_temp_new_i64(), c = tcg_temp_new_i64();
++        unsigned kind = insn.extra & 0xff;
++
++        tcg_gen_addi_i32(addr, regs[insn.rd], insn.imm);
++        tcg_gen_qemu_ld_i32(v, addr, 0, MO_LEUL);
++        if (kind >= 4 && kind < 8) {
++            tcg_gen_andi_i32(bit, n, 31);
++            tcg_gen_shl_i32(bit, tcg_constant_i32(1), bit);
++            n = bit;
++        }
++        tcg_gen_extu_i32_i64(c, n);
++        tcg_gen_umin_i64(c, c, tcg_constant_i64(32));
++        switch (kind) {
++        case 0: case 4: tcg_gen_or_i32(v, v, n); break;
++        case 1: case 5: tcg_gen_xor_i32(v, v, n); break;
++        case 2: case 6: tcg_gen_and_i32(v, v, n); break;
++        case 3: case 7: tcg_gen_andc_i32(v, v, n); break;
++        case 8: tcg_gen_add_i32(v, v, n); break;
++        case 10: tcg_gen_sub_i32(v, v, n); break;
++        case 12: case 14:
++            tcg_gen_extu_i32_i64(w, v);
++            if (kind == 12) {
++                tcg_gen_shl_i64(w, w, c);
++            } else {
++                tcg_gen_shr_i64(w, w, c);
++            }
++            tcg_gen_extrl_i64_i32(v, w);
++            break;
++        case 13: case 15:
++            tcg_gen_ext_i32_i64(w, v);
++            if (kind == 13) {
++                tcg_gen_shl_i64(w, w, c);
++                tcg_gen_smin_i64(w, w, tcg_constant_i64(INT32_MAX));
++                tcg_gen_smax_i64(w, w, tcg_constant_i64(INT32_MIN));
++            } else {
++                tcg_gen_sar_i64(w, w, c);
++            }
++            tcg_gen_extrl_i64_i32(v, w);
++            break;
++        default:
++            goto unsupported;
++        }
++        tcg_gen_qemu_st_i32(v, addr, 0, MO_LEUL);
++        break;
++    }
++    case PI32V2_ADD_SAT: {
++        TCGv_i64 a = tcg_temp_new_i64(), b = tcg_temp_new_i64();
++        bool ssat = insn.extra & 1;
++
++        if (ssat) {
++            tcg_gen_ext_i32_i64(a, regs[insn.rs]);
++            tcg_gen_ext_i32_i64(b, regs[insn.imm]);
++        } else {
++            tcg_gen_extu_i32_i64(a, regs[insn.rs]);
++            tcg_gen_extu_i32_i64(b, regs[insn.imm]);
++        }
++        if (insn.extra & 2) {
++            tcg_gen_sub_i64(a, a, b);
++        } else {
++            tcg_gen_add_i64(a, a, b);
++        }
++        tcg_gen_smin_i64(a, a, tcg_constant_i64(ssat ? INT32_MAX : UINT32_MAX));
++        tcg_gen_smax_i64(a, a, tcg_constant_i64(ssat ? INT32_MIN : 0));
++        tcg_gen_extrl_i64_i32(regs[insn.rd], a);
++        break;
++    }
++    case PI32V2_LI_HALF:
++        tcg_gen_deposit_i32(regs[insn.rd], regs[insn.rd], tcg_constant_i32(insn.imm),
++                            insn.extra ? 16 : 0, 16);
++        break;
++    case PI32V2_CC_SET:
++        tcg_gen_andi_i32(flags, flags, ~PI32V2_FLAG_C);
++        tcg_gen_ori_i32(flags, flags, insn.imm ? PI32V2_FLAG_C : 0);
++        break;
+     case PI32V2_DBNZ:
+         tcg_gen_subi_i32(regs[insn.rs], regs[insn.rs], 1);
+         tcg_gen_movcond_i32(TCG_COND_NE, pc, regs[insn.rs], tcg_constant_i32(0),
+@@ -2346,7 +2480,14 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         db->is_jmp = DISAS_NORETURN;
+         return;
+     }
+-    tcg_gen_movi_i32(pc, next);
++    if (db->tb->cs_base == next) {
++        /* the last instruction of a rep body */
++        tcg_gen_subi_i32(rep_left, rep_left, 1);
++        tcg_gen_movcond_i32(TCG_COND_NE, pc, rep_left, tcg_constant_i32(0),
++                            rep_start, tcg_constant_i32(next));
++    } else {
++        tcg_gen_movi_i32(pc, next);
++    }
+ finish:
+     if (second_base) {
+         tcg_gen_mov_i32(regs[second.rs], second_base);
+@@ -2355,7 +2496,7 @@ finish:
+         tcg_gen_mov_i32(regs[second.rd], second_value);
+     }
+     if (remaining) {
+-        gen_finish_if(remaining, else_count, start + length);
++        gen_finish_if(remaining, else_count, next);
+     }
+ }
+ 
+@@ -2404,6 +2545,9 @@ void pi32v2_tcg_init(void)
+     usp = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, usp), "usp");
+     icfg = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, icfg), "icfg");
+     cnum = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, cnum), "cnum");
++    rep_start = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, rep_start), "rep_start");
++    rep_end = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, rep_end), "rep_end");
++    rep_left = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, rep_left), "rep_left");
+     if_state = tcg_global_mem_new_i32(tcg_env, offsetof(CPUArchState, if_state),
+                                      "if_state");
+ }
+-- 
+2.53.0
+

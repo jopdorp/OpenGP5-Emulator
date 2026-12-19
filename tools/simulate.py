@@ -164,7 +164,7 @@ class OpenGP5:
 
 
 class QemuPedal:
-    """blackbox: <firmware> is an update package (.fwsc) or an app.bin, run on the pedal's QEMU machine
+    """blackbox: <firmware> is an update package (.fwsc), run on the pedal's QEMU machine
     (blackbox/build.sh builds it); platform/host/qemu_pedal.c drives it with the pedal's description"""
     def __init__(self, name): self.name = name
 
@@ -177,11 +177,10 @@ class QemuPedal:
 
     def image(self, firmware, d):
         image = d / "flash.bin"
-        self.base = subprocess.check_output([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)],
-                                            text=True).strip()
+        subprocess.run([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)], check=True)
         return image
 
-    def args(self, a): return ["-machine", f"app-base={self.base}"]
+    def args(self, a): return os.environ.get("QEMU_PEDAL_ARGS", "").split()  # e.g. "-machine trace=on -D boot.log"
 
     def script(self, w, line, bad):
         """peek ADDR LEN: guest memory, printed"""

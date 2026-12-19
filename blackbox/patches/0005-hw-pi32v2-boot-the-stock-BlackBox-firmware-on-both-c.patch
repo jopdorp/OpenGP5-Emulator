@@ -1,0 +1,767 @@
+From ed188c7383b6751aa95d37117cdfce9c3b2c5f91 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 10:19:46 +0100
+Subject: [PATCH 5/7] hw/pi32v2: boot the stock BlackBox firmware on both cores
+
+Second core, OS tick and its counter, timers, CRC, random numbers, radio stubs, SPI1 DMA interrupt, any audio half length, a bring-up trace and parts that never answer.
+---
+ hw/pi32v2/blackbox.c | 454 +++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 372 insertions(+), 82 deletions(-)
+
+diff --git a/hw/pi32v2/blackbox.c b/hw/pi32v2/blackbox.c
+index de7c38f7cd..e9b92a4f15 100644
+--- a/hw/pi32v2/blackbox.c
++++ b/hw/pi32v2/blackbox.c
+@@ -28,11 +28,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(BlackBox, BLACKBOX_MACHINE)
+ 
+ enum {
+     SRAM = 0x01c00000, SRAM_SIZE = 512 * KiB,
++    SRAM2 = 0x01f00000, SRAM2_SIZE = 256 * KiB, OVL = 0x04000000, OVL_SIZE = 512 * KiB,
+     XIP = 0x02000000, FLASH_SIZE = 1 * MiB,
+     ENTRY = 0x02000120, BOOT_BLOCK = 0x01c7fe08, VECTORS = 0x01c7fe00,
+     CHIP_KEY = 0x980f, BOOT_TRIM = 0xf80a,
+-    LSFR = 0x10000, HSFR = 0x40000, CORE = 0x01ee0000, BLOCK_SIZE = 0x20000,
+-    IRQ_ALNK0 = 11, IRQ_SARADC = 24, IRQ_TIMER5 = 63, IRQ_SOFT0 = 120,
++    LSFR = 0x10000, HSFR = 0x40000, CORE = 0x01ee0000, BLOCK_SIZE = 0x30000,
++    IRQ_TICK = 3, IRQ_ALNK0 = 11, IRQ_SPI1 = 16, IRQ_SARADC = 24, IRQ_TIMER5 = 63, IRQ_SOFT0 = 120,
+     FRAMES = 128, TICKS_PER_FRAME = 544,     /* 24 MHz / 544 = 44117.6 Hz */
+     LCD_W = 240, LCD_H = 320, SHOWN_H = 240,
+ };
+@@ -41,7 +42,14 @@ enum {
+ enum { C_MASTER, C_BATTERY, C_HOME, C_FX, C_AMP, C_MOD, C_LEFT, C_RIGHT,
+        C_PUSH, C_DLY, C_REV, C_CAB, C_ENCODER };
+ 
++typedef struct Poll {
++    uint32_t pc, addr, n;
++    int64_t start, last;
++    uint64_t v;
++} Poll;
++
+ typedef struct Timer {
++    struct BlackBox *s;
+     uint32_t con, cnt, prd;
+     int64_t start;               /* virtual ns at which cnt was valid */
+     QEMUTimer *t;
+@@ -51,16 +59,26 @@ typedef struct Timer {
+ struct BlackBox {
+     MachineState parent;
+     char *link_path;
+-    CPUState *cpu;
+-    MemoryRegion sram, flash, sfr[3];
++    char *deaf;                      /* bring-up: this part never answers (lcd, alnk, adc, p33, radio, ...) */
++    bool trace;                      /* log every register write (bring-up) */
++    GHashTable *logged;              /* unimplemented accesses already logged */
++    QEMUTimer *where;                /* trace: both cores' pc every 100 ms */
++    Poll poll[2];                    /* trace: each core's current run of reads */
++    CPUState *cpu, *cpu1;
++    int lock_owner;
++    MemoryRegion sram, sram2, ovl, flash, sfr[3];
+     uint8_t reg[3][BLOCK_SIZE];      /* LSFR, HSFR, CORE storage */
+     uint64_t pending[2];             /* interrupt sources 0..127 */
+-    Timer timer[2];                  /* TIMER4, TIMER5 */
++    Timer timer[6];                  /* TIMER0..5 */
++    QEMUTimer *tick;                 /* the OS tick, 100 Hz */
++    int64_t tick_start;              /* when the tick counter (0xf0f0) was 0 */
++    bool paused[2];
+     /* ALNK0 + codec */
+     QEMUTimer *codec;
+     int64_t codec_start;
+-    uint64_t codec_blocks;
+-    unsigned half;
++    uint64_t codec_frames;
++    unsigned half, pos;
++    int32_t hout[FRAMES * 2], hin[FRAMES];
+     uint32_t late;
+     PedalLink *link;
+     /* SARADC, GPIO inputs */
+@@ -77,24 +95,30 @@ struct BlackBox {
+     uint8_t *nor, nor_cmd;
+     unsigned nor_n;
+     uint32_t nor_addr, app_base;
++    uint16_t crc;
++    uint32_t rng;
+     uint8_t lcd_cmd, lcd_arg[4];
+     unsigned lcd_n, lcd_x, lcd_y, lcd_x0, lcd_x1, lcd_y0, lcd_y1;
+     uint16_t lcd[LCD_H][LCD_W];
+ };
+ 
++static bool deaf(BlackBox *s, const char *part) { return s->deaf && !strcmp(s->deaf, part); }
++
++static double guest_s(void) { return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9; }
++
+ static uint32_t rd(BlackBox *s, int b, hwaddr a) { return ldl_le_p(&s->reg[b][a]); }
+ static void wr(BlackBox *s, int b, hwaddr a, uint32_t v) { stl_le_p(&s->reg[b][a], v); }
+ 
+-/* interrupt controller: ICFG nibble per source, bit 0 enable, bits 3:1 priority */
++/* interrupt controller: ICFG nibble per source, bit 0 enable, bits 3:1
++ * priority; core 0's bank at 0xf100, core 1's at 0xf300 */
+ 
+-static int bb_pending_irq(void *opaque)
++static int pending_for(BlackBox *s, int core)
+ {
+-    BlackBox *s = opaque;
+     int best = -1;
+     unsigned best_prio = 0;
+ 
+     for (int n = 0; n < 128; n++) {
+-        unsigned cfg = extract32(rd(s, 2, 0xf100 + 4 * (n >> 3)), (n & 7) * 4, 4);
++        unsigned cfg = extract32(rd(s, 2, 0xf100 + 0x200 * core + 4 * (n >> 3)), (n & 7) * 4, 4);
+ 
+         if ((s->pending[n >> 6] >> (n & 63) & 1) && (cfg & 1) &&
+             (best < 0 || (cfg >> 1) > best_prio)) {
+@@ -105,22 +129,40 @@ static int bb_pending_irq(void *opaque)
+     return best;
+ }
+ 
++static int bb_pending_irq(void *opaque)
++{
++    return pending_for(opaque, current_cpu->cpu_index);
++}
++
+ static void bb_irq_update(BlackBox *s)
+ {
+-    if (bb_pending_irq(s) >= 0) {
+-        cpu_interrupt(s->cpu, CPU_INTERRUPT_HARD);
+-    } else {
+-        cpu_reset_interrupt(s->cpu, CPU_INTERRUPT_HARD);
++    CPUState *cpus[2] = { s->cpu, s->cpu1 };
++
++    for (int i = 0; i < 2; i++) {
++        if (pending_for(s, i) >= 0) {
++            cpu_interrupt(cpus[i], CPU_INTERRUPT_HARD);
++        } else {
++            cpu_reset_interrupt(cpus[i], CPU_INTERRUPT_HARD);
++        }
+     }
+ }
+ 
++/* core 1: held in reset (C1_CON bit 1) until core 0 writes bit 3; it starts
++ * at the word the firmware left at 0x01C7FFF8 */
++static void c1_start(CPUState *cpu, run_on_cpu_data entry)
++{
++    cpu_reset(cpu);
++    cpu_set_pc(cpu, entry.host_int);
++    cpu->halted = false;
++}
++
+ static void bb_irq(BlackBox *s, int n, bool level)
+ {
+     s->pending[n >> 6] = deposit64(s->pending[n >> 6], n & 63, 1, level);
+     bb_irq_update(s);
+ }
+ 
+-/* TIMER4/5: CON [1:0] mode, [7:4] prescaler, bit 14 clear pending (write),
++/* TIMER0..5: CON [1:0] mode, [7:4] prescaler, bit 14 clear pending (write),
+  * bit 15 pending; counts the 24 MHz crystal up to PRD, then pends and wraps */
+ 
+ static const unsigned prescale[16] = { 1, 4, 16, 64, 2, 8, 32, 128, 256, 1024,
+@@ -148,13 +190,15 @@ static void jl_timer_arm(Timer *t)
+     }
+ }
+ 
+-static void t5_expired(void *opaque)
++static void jl_timer_expired(void *opaque)
+ {
+-    BlackBox *s = opaque;
+-    Timer *t = &s->timer[1];
++    Timer *t = opaque;
+ 
++    if (deaf(t->s, "timers")) {
++        return;
++    }
+     t->con |= 1 << 15;
+-    bb_irq(s, t->irq, true);
++    bb_irq(t->s, t->irq, true);
+     jl_timer_arm(t);
+ }
+ 
+@@ -178,50 +222,97 @@ static void jl_timer_write(BlackBox *s, Timer *t, hwaddr a, uint32_t v)
+     jl_timer_arm(t);
+ }
+ 
++/* OS tick at CORE 0xf0ec: bit 0 runs, bit 6 clears, bit 7 pending; 100 Hz
++ * whatever the period register says (fm1-emu does the same) */
++static void tick_restart(BlackBox *s)
++{
++    s->tick_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (!deaf(s, "tick")) {
++        timer_mod(s->tick, s->tick_start + NANOSECONDS_PER_SECOND / 100);
++    }
++}
++
++/* 0xf0f0 counts the period register's units (the system clock) up to 0xf0f4
++ * over the 10 ms; the audio interrupt times its halves with it */
++static uint32_t tick_count(BlackBox *s)
++{
++    int64_t into = MIN(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->tick_start,
++                       NANOSECONDS_PER_SECOND / 100);
++
++    return muldiv64(into, rd(s, 2, 0xf0f4), NANOSECONDS_PER_SECOND / 100);
++}
++
++static void os_tick(void *opaque)
++{
++    BlackBox *s = opaque;
++
++    wr(s, 2, 0xf0ec, rd(s, 2, 0xf0ec) | 0x80);
++    bb_irq(s, IRQ_TICK, true);
++    tick_restart(s);
++}
++
+ /* ALNK0 + DMA: CON0 bit 11 runs, CON1 a nibble per channel (bit 0 on),
+  * CON2 bits 7:4 half done per channel, writing bit n clears pend n+4.
+- * Each half of LEN words goes out and in every 128 frames; the halves
++ * Each half is LEN words (L/R interleaved, LEN / 2 frames); the halves
+  * alternate. The codec clock runs from power-on, so the host gets a block
+- * every 128 frames whether or not the firmware plays. */
++ * every FRAMES frames whether or not the firmware plays. Halves shorter
++ * than a host block take their input from the previous block. */
++
++static unsigned codec_step(BlackBox *s)
++{
++    unsigned len = lduw_le_p(&s->reg[0][0x2e20]);
++
++    return (s->reg[0][0x2e01] & 8) && len && FRAMES % (len / 2) == 0 ? len / 2 : FRAMES;
++}
+ 
+ static int64_t codec_deadline(BlackBox *s)
+ {
+     return s->codec_start +
+-           muldiv64((s->codec_blocks + 1) * FRAMES * TICKS_PER_FRAME, 1000, 24);
++           muldiv64((s->codec_frames + codec_step(s)) * TICKS_PER_FRAME, 1000, 24);
+ }
+ 
+ static void codec_restart(BlackBox *s)
+ {
+     s->codec_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    s->codec_blocks = 0;
++    s->codec_frames = 0;
++    s->pos = 0;
+     timer_mod(s->codec, codec_deadline(s));
+ }
+ 
+ static void codec_block(void *opaque)
+ {
+     BlackBox *s = opaque;
+-    uint32_t con0 = lduw_le_p(&s->reg[0][0x2e00]), con1 = rd(s, 0, 0x2e04);
+-    uint32_t len = lduw_le_p(&s->reg[0][0x2e20]);
++    unsigned n = codec_step(s);
++    uint32_t con1 = rd(s, 0, 0x2e04);
+     uint8_t *con2 = &s->reg[0][0x2e08];
+-    int32_t out[FRAMES * 2] = { 0 }, in[FRAMES];
+     uint32_t words[FRAMES * 2];
+ 
+-    if ((con0 & 0x800) && len == FRAMES * 2) {
+-        hwaddr tx = rd(s, 0, 0x2e10) + s->half * len * 4;
+-        hwaddr rx = rd(s, 0, 0x2e14) + s->half * len * 4;
++    if (n == FRAMES && !(s->reg[0][0x2e01] & 8)) {
++        memset(s->hout, 0, sizeof s->hout);
++        pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++    } else {
++        hwaddr tx = rd(s, 0, 0x2e10) + s->half * n * 8;
++        hwaddr rx = rd(s, 0, 0x2e14) + s->half * n * 8;
+ 
+-        address_space_read(&address_space_memory, tx, MEMTXATTRS_UNSPECIFIED,
+-                           words, sizeof words);
+-        for (int i = 0; i < FRAMES * 2; i++) {
+-            out[i] = (int32_t)(le32_to_cpu(words[i]) << 8); /* 24-bit right-justified */
++        address_space_read(&address_space_memory, tx, MEMTXATTRS_UNSPECIFIED, words, n * 8);
++        for (int i = 0; i < n * 2; i++) {
++            s->hout[s->pos * 2 + i] = (int32_t)(le32_to_cpu(words[i]) << 8); /* 24-bit right-justified */
+         }
+-        pedal_link_exchange(s->link, out, in, FRAMES, s->late);
+-        for (int i = 0; i < FRAMES; i++) {
+-            words[2 * i] = cpu_to_le32(((uint32_t)in[i] >> 8) & 0xffffff); /* guitar on RX left */
++        if (n == FRAMES) {
++            pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++        }
++        for (int i = 0; i < n; i++) {
++            words[2 * i] = cpu_to_le32(((uint32_t)s->hin[s->pos + i] >> 8) & 0xffffff); /* guitar on RX left */
+             words[2 * i + 1] = 0;
+         }
+-        address_space_write(&address_space_memory, rx, MEMTXATTRS_UNSPECIFIED,
+-                            words, sizeof words);
++        address_space_write(&address_space_memory, rx, MEMTXATTRS_UNSPECIFIED, words, n * 8);
++        s->pos += n;
++        if (s->pos == FRAMES) {
++            s->pos = 0;
++            if (n < FRAMES) {
++                pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
++            }
++        }
+         for (int ch = 0; ch < 4; ch++) {
+             if (con1 >> (4 * ch) & 1) {
+                 s->late += !!(*con2 & (0x10 << ch)); /* the last half was never taken */
+@@ -229,11 +320,9 @@ static void codec_block(void *opaque)
+             }
+         }
+         s->half ^= 1;
+-        bb_irq(s, IRQ_ALNK0, *con2 & 0xf0);
+-    } else {
+-        pedal_link_exchange(s->link, out, in, FRAMES, s->late);
++        bb_irq(s, IRQ_ALNK0, (*con2 & 0xf0) && !deaf(s, "alnk"));
+     }
+-    s->codec_blocks++;
++    s->codec_frames += n;
+     timer_mod(s->codec, codec_deadline(s));
+ }
+ 
+@@ -248,7 +337,7 @@ static void alnk_write(BlackBox *s, hwaddr a, uint64_t v, unsigned size)
+     }
+     stn_le_p(&s->reg[0][a], size, v);
+     if (a == 0x2e00 && (v & 0x800) && !(was & 0x800)) {
+-        s->half = 0;     /* the DMA starts on the first half, a block from now */
++        s->half = 0;     /* the DMA starts on the first half, a half from now */
+         codec_restart(s);
+     }
+ }
+@@ -263,7 +352,7 @@ static void adc_write(BlackBox *s, uint32_t v)
+     if (v & 0x40) {
+         done = 0;
+     }
+-    if ((v & 0x50) == 0x50) {
++    if ((v & 0x50) == 0x50 && !deaf(s, "adc")) {
+         done = 0x80;
+         wr(s, 0, 0x3104, s->adc[(v >> 8) & 15]);
+     }
+@@ -337,7 +426,9 @@ static void bb_control(void *opaque, unsigned id, int32_t v)
+ 
+ static void wdt_expired(void *opaque)
+ {
+-    qemu_log_mask(LOG_GUEST_ERROR, "blackbox: watchdog reset\n");
++    BlackBox *s = opaque;
++
++    qemu_log_mask(LOG_GUEST_ERROR, "blackbox: watchdog reset at pc 0x%08x\n", cpu_env(s->cpu)->pc);
+     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+ }
+ 
+@@ -381,7 +472,29 @@ static void p33_write(BlackBox *s, uint32_t v)
+             }
+         }
+     }
+-    wr(s, 0, 0x3e08, v & ~0x12);   /* the transfer is done at once */
++    wr(s, 0, 0x3e08, deaf(s, "p33") ? v : v & ~0x12);   /* the transfer is done at once */
++}
++
++/* JieLi ENC: XOR with a CRC-16/CCITT register stepped per byte */
++static void jl_enc(uint8_t *p, size_t n, uint16_t key)
++{
++    for (size_t i = 0; i < n; i++) {
++        p[i] ^= key;
++        key = key << 1 ^ (key & 0x8000 ? 0x1021 : 0);
++    }
++}
++
++/* the XIP window: the app area through SFCENC, decrypted except inside the
++ * firmware's plain window (UNENC_L 0x4030C .. UNENC_H 0x40308 with CON bit 1) */
++static void xip_block(BlackBox *s, uint32_t o)
++{
++    uint8_t *xip = (uint8_t *)memory_region_get_ram_ptr(&s->flash) + (o & ~31);
++    uint32_t at = XIP + (o & ~31);
++
++    memcpy(xip, s->nor + s->app_base + (o & ~31), 32);
++    if (!(rd(s, 1, 0x300) & 2) || at < rd(s, 1, 0x30c) || at > rd(s, 1, 0x308)) {
++        jl_enc(xip, 32, CHIP_KEY ^ ((o & ~31) >> 2));
++    }
+ }
+ 
+ /* SPI0 with the SFC off reaches the NOR as stored: its JEDEC ID (EB6014,
+@@ -409,6 +522,11 @@ static uint8_t nor_byte(BlackBox *s, uint8_t b)
+             uint32_t size = c == 0x20 ? 4 * KiB : 64 * KiB;
+ 
+             memset(s->nor + (s->nor_addr & -size), 0xff, size);
++            for (uint32_t o = s->nor_addr & -size; o < (s->nor_addr & -size) + size; o += 32) {
++                if (o >= s->app_base) {
++                    xip_block(s, o - s->app_base);
++                }
++            }
+         }
+         return 0xff;
+     }
+@@ -417,6 +535,9 @@ static uint8_t nor_byte(BlackBox *s, uint8_t b)
+     }
+     if (c == 0x02) {
+         s->nor[s->nor_addr] &= b;
++        if (s->nor_addr >= s->app_base) {
++            xip_block(s, s->nor_addr - s->app_base);
++        }
+     } else if (c != 0x03 && c != 0x0b) {
+         return 0xff;
+     }
+@@ -433,6 +554,9 @@ static uint8_t lcd_byte(BlackBox *s, uint8_t b)
+     if (pin_out(s, 1, 1)) {
+         return 0xff;
+     }
++    if (s->trace && (!pin_out(s, 1, 5) || (s->lcd_cmd != 0x2c && s->lcd_cmd != 0x3c))) {
++        qemu_log("blackbox: lcd %s %02x t=%.6f\n", pin_out(s, 1, 5) ? "data" : "cmd", b, guest_s());
++    }
+     if (!pin_out(s, 1, 5)) {
+         s->lcd_cmd = b;
+         s->lcd_n = 0;
+@@ -482,6 +606,10 @@ static void spi_write(BlackBox *s, hwaddr a, uint32_t v)
+     hwaddr base = a & ~0xff;
+     uint8_t (*dev)(BlackBox *, uint8_t) = base == 0x1c00 ? nor_byte : lcd_byte;
+ 
++    if (a == base) {
++        /* CON: bit 15 done, written bit 14 clears it, bit 13 interrupts (SPI1: IRQ 16) */
++        v = (v & ~0xc000) | (v & 0x4000 ? 0 : rd(s, 0, a) & 0x8000);
++    }
+     wr(s, 0, a, v);
+     if ((a & 0xff) == 0x08) {
+         wr(s, 0, a, dev(s, v));
+@@ -500,6 +628,12 @@ static void spi_write(BlackBox *s, hwaddr a, uint32_t v)
+             address_space_write(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, buf, v);
+         }
+     }
++    if (((a & 0xff) == 0x08 || (a & 0xff) == 0x10) && !deaf(s, base == 0x1c00 ? "nor" : "lcd")) {
++        wr(s, 0, base, rd(s, 0, base) | 0x8000);
++    }
++    if (base == 0x1d00) {
++        bb_irq(s, IRQ_SPI1, (rd(s, 0, base) & 0xa000) == 0xa000);
++    }
+ }
+ 
+ /* register blocks */
+@@ -509,9 +643,10 @@ static const hwaddr block_base[3] = { LSFR, HSFR, CORE };
+ static bool known(int b, hwaddr a)
+ {
+     static const struct { int b; hwaddr lo, hi; } blocks[] = {
+-        { 0, 0x0000, 0x0200 }, { 0, 0x0800, 0x0a00 },   /* clocks, power; TIMER4/5 */
++        { 0, 0x0000, 0x0200 }, { 0, 0x0400, 0x0a00 },   /* clocks, power; TIMER0..5 */
+         { 0, 0x1800, 0x1a00 }, { 0, 0x1c00, 0x1e00 },   /* USB0, WLA; SPI0, SPI1 */
+         { 0, 0x2e00, 0x2f00 }, { 0, 0x3100, 0x3200 },   /* ALNK0; SARADC */
++        { 0, 0x3500, 0x3508 }, { 0, 0x3b00, 0x3b08 },   /* CRC; random numbers */
+         { 0, 0x3e00, 0x3f00 }, { 1, 0x0200, 0x0400 },   /* P33; SFC, SFCENC */
+         { 1, 0x10000, 0x11100 },                        /* GPIO, IOMAP */
+         { 2, 0xe000, 0xe400 }, { 2, 0xf000, 0xf400 },   /* corex2; interrupt controller */
+@@ -527,43 +662,134 @@ static bool known(int b, hwaddr a)
+ 
+ static bool is_timer(int b, hwaddr a)
+ {
+-    return b == 0 && (a & ~0x1ff) == 0x0800 && (a & 0xff) < 12;
++    return b == 0 && a >= 0x0400 && a < 0x0a00 && (a & 0xff) < 12;
+ }
+ 
+-static uint64_t sfr_read(BlackBox *s, int b, hwaddr a, unsigned size)
++/* an access outside every known block is logged once per address, pc and
++ * direction; with trace=on every write is logged, with the core and pc */
++static void bb_log(BlackBox *s, int b, hwaddr a, uint64_t v, bool write)
++{
++    uint32_t pc = current_cpu ? cpu_env(current_cpu)->pc : 0;
++    int core = current_cpu ? current_cpu->cpu_index : 0;
++    bool unknown = !known(b, a);
++
++    if (unknown && !g_hash_table_add(s->logged, GUINT_TO_POINTER(((block_base[b] + a) * 2 + write) ^ pc << 7))) {
++        unknown = false;
++    }
++    if (unknown || (write && s->trace)) {
++        qemu_log("blackbox%s: %d %08x %s 0x%" HWADDR_PRIx " = 0x%" PRIx64 " t=%.6f\n", unknown ? " unknown" : "",
++                 core, pc, write ? "w" : "r", block_base[b] + a, v, guest_s());
++    }
++}
++
++/* trace: a run of reads of one register from one instruction is a poll; those over 1 ms are logged */
++static void poll_end(Poll *p, int core, const char *how)
++{
++    if (p->last - p->start > SCALE_MS) {
++        qemu_log("blackbox: poll %d %08x r 0x%x = 0x%" PRIx64 ", %u reads over %.3f ms%s t=%.6f\n", core, p->pc,
++                 p->addr, p->v, p->n, (p->last - p->start) / 1e6, how, p->start / 1e9);
++    }
++}
++
++static void bb_poll(BlackBox *s, uint32_t addr, uint64_t v)
++{
++    int core = current_cpu->cpu_index;
++    Poll *p = &s->poll[core];
++    uint32_t pc = cpu_env(current_cpu)->pc;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (pc == p->pc && addr == p->addr && now - p->last < 20 * SCALE_US) {
++        p->last = now;
++        p->v = v;
++        p->n++;
++        return;
++    }
++    poll_end(p, core, "");
++    *p = (Poll){ pc, addr, 1, now, now, v };
++}
++
++static void bb_where(void *opaque)
++{
++    BlackBox *s = opaque;
++
++    qemu_log("blackbox: pc %08x %08x%s t=%.6f\n", cpu_env(s->cpu)->pc, cpu_env(s->cpu1)->pc,
++             s->cpu1->halted ? " (halted)" : "", guest_s());
++    for (int i = 0; i < 2; i++) {
++        poll_end(&s->poll[i], i, ", still polling");
++    }
++    timer_mod(s->where, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
++}
++
++static uint64_t sfr_value(BlackBox *s, int b, hwaddr a, unsigned size)
+ {
+     if (!known(b, a)) {
+-        qemu_log_mask(LOG_UNIMP, "blackbox: read 0x%" HWADDR_PRIx " pc 0x%08x\n",
+-                      block_base[b] + a, cpu_env(s->cpu)->pc);
++        bb_log(s, b, a, ldn_le_p(&s->reg[b][a], size), false);
+     }
+     if (is_timer(b, a)) {
+-        Timer *t = &s->timer[(a >> 8) & 1];
++        Timer *t = &s->timer[(a >> 8) - 4];
+ 
+         return (a & 0xff) == 0 ? t->con : (a & 0xff) == 4 ? jl_timer_count(t) : t->prd;
+     }
+     if (b == 0 && (a == 0x1804 || a == 0x1c00 || a == 0x1d00)) {
+-        return rd(s, 0, a) | 0x8000;    /* USB SIE access, SPI0/1 transfers: done at once */
++        return rd(s, 0, a) | (deaf(s, a == 0x1804 ? "usb" : a == 0x1c00 ? "nor" : "lcd") ? 0 : 0x8000);
++    }
++    if (b == 0 && a == 0x1001c && !deaf(s, "radio")) {
++        return 0;                       /* the BT baseband's clock latch: done at once */
++    }
++    if (b == 0 && a == 0x20f00 && !deaf(s, "radio")) {
++        return rd(s, 0, a) | 1 << 20;   /* the radio's register DMA: done at once */
++    }
++    if (b == 0 && a == 0x1978 && !deaf(s, "trim")) {
++        /* JL_ANA DAC trim measurement: done, mid scale, "this step is right"
++         * (fm1-emu); the audio calibration then ends at once */
++        return (rd(s, 0, a) & ~0xff00) | 0x40000 | 0x8000 | 0x20;
+     }
+     if (b == 1 && a >= 0x10000 && a < 0x10200 && (a & 0x3f) == 4) {
+         return gpio_in(s, (a - 0x10000) >> 6);
+     }
+-    if (b == 2 && a == 0xe008) {
++    if (b == 2 && a == 0xe008 && !deaf(s, "cache")) {
+         return rd(s, 2, a) | 0x4000;    /* cache idle */
+     }
++    if (b == 0 && a == 0x3504) {
++        return s->crc;
++    }
++    if (b == 0 && (a & ~4) == 0x3b00) {
++        s->rng ^= s->rng << 13;         /* xorshift from a fixed seed: runs repeat */
++        s->rng ^= s->rng >> 17;
++        s->rng ^= s->rng << 5;
++        return s->rng;
++    }
++    if (b == 2 && (a == 0xe000 || a == 0xe004)) {
++        return rd(s, 2, a) | (s->paused[a >> 2 & 1] ? 0x10 : 0);
++    }
++    if (b == 2 && a == 0xf0f0) {
++        return tick_count(s);
++    }
++    if (b == 2 && (a == 0xf1a0 || a == 0xf1a4)) {
++        /* the set word reads the pending soft interrupts, the clear word 0 */
++        return a == 0xf1a0 ? s->pending[1] >> (IRQ_SOFT0 - 64) & 0xff : 0;
++    }
+     if (b == 2 && a >= 0xf180 && a < 0xf190) {
+         return extract64(s->pending[(a - 0xf180) >> 3], (a & 4) * 8, 32);
+     }
+     return ldn_le_p(&s->reg[b][a], size);
+ }
+ 
+-static void sfr_write(BlackBox *s, int b, hwaddr a, uint64_t v, unsigned size)
++static uint64_t sfr_read(BlackBox *s, int b, hwaddr a, unsigned size)
+ {
+-    if (!known(b, a)) {
+-        qemu_log_mask(LOG_UNIMP, "blackbox: write 0x%" HWADDR_PRIx " = 0x%" PRIx64
+-                      " pc 0x%08x\n", block_base[b] + a, v, cpu_env(s->cpu)->pc);
++    uint64_t v = sfr_value(s, b, a, size);
++
++    if (s->trace) {
++        bb_poll(s, block_base[b] + a, v);
+     }
++    return v;
++}
++
++static void sfr_write(BlackBox *s, int b, hwaddr a, uint64_t v, unsigned size)
++{
++    bb_log(s, b, a, v, true);
+     if (is_timer(b, a)) {
+-        jl_timer_write(s, &s->timer[(a >> 8) & 1], a & 0xff, v);
++        jl_timer_write(s, &s->timer[(a >> 8) - 4], a & 0xff, v);
+         return;
+     } else if (b == 0 && a >= 0x2e00 && a < 0x2f00) {
+         alnk_write(s, a, v, size);
+@@ -581,6 +807,48 @@ static void sfr_write(BlackBox *s, int b, hwaddr a, uint64_t v, unsigned size)
+         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+     } else if (b == 1 && a == 0x100c0 && (v & 1)) {
+         s->nor_n = 0;                    /* flash CS high */
++    } else if (b == 0 && a == 0x2101c && !deaf(s, "radio")) {
++        v &= ~(1 << 17);                 /* the analog serial port is never busy */
++    } else if (b == 0 && a == 0x3500) {
++        /* CRC unit: CCITT, MSB first; the NOR file system checks entries with it */
++        s->crc ^= (v & 0xff) << 8;
++        for (int i = 0; i < 8; i++) {
++            s->crc = s->crc << 1 ^ (s->crc & 0x8000 ? 0x1021 : 0);
++        }
++    } else if (b == 0 && a == 0x3504) {
++        s->crc = v;
++    } else if (b == 1 && a >= 0x300 && a < 0x310) {
++        stn_le_p(&s->reg[b][a], size, v);
++        for (uint32_t o = 0; o < FLASH_SIZE - s->app_base; o += 32) {
++            xip_block(s, o);
++        }
++        return;
++    } else if (b == 2 && (a == 0xe000 || a == 0xe004)) {
++        /* C0/C1_CON: bit 2 pauses (bit 4 reads paused), bit 3 runs again,
++         * both pulses; the first run of core 1 releases it from reset. Cores
++         * are not really stopped: flash never changes under them here. */
++        if (v & 4) {
++            s->paused[a >> 2 & 1] = true;
++        } else if (v & 8) {
++            s->paused[a >> 2 & 1] = false;
++            if (a == 0xe004 && (rd(s, 2, a) & 2) && s->cpu1->halted && !deaf(s, "core1")) {
++                async_run_on_cpu(s->cpu1, c1_start, RUN_ON_CPU_HOST_INT(address_space_ldl_le(
++                    &address_space_memory, 0x01c7fff8, MEMTXATTRS_UNSPECIFIED, NULL)));
++            }
++        }
++        v &= ~0x1c;
++    } else if (b == 2 && a == 0xf0ec) {
++        if (v & 0x40) {
++            bb_irq(s, IRQ_TICK, false);
++        }
++        if (!(v & 1)) {
++            timer_del(s->tick);
++        } else if (!(rd(s, 2, a) & 1)) {
++            tick_restart(s);
++        }
++        v = (v & 0x3f) | (rd(s, 2, a) & 0x80 & ~(v & 0x40) << 1);
++    } else if (b == 2 && a == 0xf0f0 && (rd(s, 2, 0xf0ec) & 1)) {
++        tick_restart(s);
+     } else if (b == 2 && a == 0xe240 && v == 0xe7) {
+         v = rd(s, 2, a) ^ 1;             /* 0xE7 toggles the debug write unlock */
+     } else if (b == 2 && (a == 0xf1a0 || a == 0xf1a4)) {
+@@ -609,15 +877,6 @@ BLOCK_OPS(1)
+ BLOCK_OPS(2)
+ static const MemoryRegionOps *const sfr_ops[3] = { &sfr_ops0, &sfr_ops1, &sfr_ops2 };
+ 
+-/* JieLi ENC: XOR with a CRC-16/CCITT register stepped per byte */
+-static void jl_enc(uint8_t *p, size_t n, uint16_t key)
+-{
+-    for (size_t i = 0; i < n; i++) {
+-        p[i] ^= key;
+-        key = key << 1 ^ (key & 0x8000 ? 0x1021 : 0);
+-    }
+-}
+-
+ static void bb_reset(void *opaque)
+ {
+     BlackBox *s = opaque;
+@@ -625,6 +884,7 @@ static void bb_reset(void *opaque)
+     cpu_reset(s->cpu);
+     cpu_set_pc(s->cpu, ENTRY);
+     cpu_env(s->cpu)->regs[0] = BOOT_BLOCK;
++    cpu_env(s->cpu)->task_stack_active = true;      /* the SPL hands core 0 over in user mode */
+     {
+         /* the SPL's boot object: its header copy, app base, XIP, key and trim */
+         uint32_t obj[14] = { BOOT_BLOCK + 24, s->app_base, XIP, BOOT_TRIM << 16 | CHIP_KEY, ~0u, ~0u };
+@@ -635,11 +895,21 @@ static void bb_reset(void *opaque)
+     }
+     memset(s->reg, 0, sizeof s->reg);
+     memset(s->pending, 0, sizeof s->pending);
+-    for (int i = 0; i < 2; i++) {
++    for (uint32_t o = 0; o < FLASH_SIZE - s->app_base; o += 32) {
++        xip_block(s, o);
++    }
++    wr(s, 2, 0xe004, 2);
++    cpu_reset(s->cpu1);
++    s->cpu1->halted = true;
++    s->lock_owner = 0;
++    timer_del(s->tick);
++    s->paused[0] = s->paused[1] = false;
++    for (int i = 0; i < 6; i++) {
+         s->timer[i].con = s->timer[i].cnt = s->timer[i].prd = 0;
+         timer_del(s->timer[i].t);
+     }
+     s->p33_n = s->nor_n = 0;
++    s->rng = 0x2545f491;
+     timer_del(s->wdt);
+     codec_restart(s);
+ }
+@@ -648,8 +918,9 @@ static void bb_init(MachineState *machine)
+ {
+     BlackBox *s = BLACKBOX_MACHINE(machine);
+     PI32V2CPU *cpu;
+-    uint8_t head[160], *xip;
++    uint8_t head[160];
+ 
++    s->logged = g_hash_table_new(NULL, NULL);
+     s->nor = g_malloc(FLASH_SIZE);
+     memset(s->nor, 0xff, FLASH_SIZE);
+     if (!machine->kernel_filename || load_image_size(machine->kernel_filename, s->nor, FLASH_SIZE) < 0x1000) {
+@@ -669,15 +940,14 @@ static void bb_init(MachineState *machine)
+     }
+     memory_region_init_ram(&s->sram, NULL, "blackbox.sram", SRAM_SIZE, &error_fatal);
+     memory_region_add_subregion(get_system_memory(), SRAM, &s->sram);
++    memory_region_init_ram(&s->sram2, NULL, "blackbox.sram2", SRAM2_SIZE, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), SRAM2, &s->sram2);
++    memory_region_init_ram(&s->ovl, NULL, "blackbox.ovl", OVL_SIZE, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), OVL, &s->ovl);
+     memory_region_init_rom(&s->flash, NULL, "blackbox.xip", FLASH_SIZE - s->app_base, &error_fatal);
+     memory_region_add_subregion(get_system_memory(), XIP, &s->flash);
+-    xip = memory_region_get_ram_ptr(&s->flash);
+-    memcpy(xip, s->nor + s->app_base, FLASH_SIZE - s->app_base);
+-    for (uint32_t o = 0; o < FLASH_SIZE - s->app_base; o += 32) {
+-        jl_enc(xip + o, 32, CHIP_KEY ^ (o >> 2));    /* SFCENC, from the area's start */
+-    }
+     for (int b = 0; b < 3; b++) {
+-        memory_region_init_io(&s->sfr[b], NULL, sfr_ops[b], s, "blackbox.sfr", BLOCK_SIZE);
++        memory_region_init_io(&s->sfr[b], NULL, sfr_ops[b], s, "blackbox.sfr", b ? 0x20000 : BLOCK_SIZE);
+         memory_region_add_subregion(get_system_memory(), block_base[b], &s->sfr[b]);
+     }
+ 
+@@ -686,10 +956,24 @@ static void bb_init(MachineState *machine)
+     cpu->pending_irq = bb_pending_irq;
+     cpu->irq_opaque = s;
+     cpu->vector_base = VECTORS;
+-    s->timer[0].irq = -1;
+-    s->timer[1].irq = IRQ_TIMER5;
+-    s->timer[1].t = timer_new_ns(QEMU_CLOCK_VIRTUAL, t5_expired, s);
+-    s->timer[0].t = timer_new_ns(QEMU_CLOCK_VIRTUAL, t5_expired, s);
++    cpu->lock_owner = &s->lock_owner;
++    s->cpu1 = cpu_create(machine->cpu_type);
++    s->cpu1->start_powered_off = true;
++    PI32V2_CPU(s->cpu1)->pending_irq = bb_pending_irq;
++    PI32V2_CPU(s->cpu1)->irq_opaque = s;
++    PI32V2_CPU(s->cpu1)->vector_base = VECTORS;
++    PI32V2_CPU(s->cpu1)->lock_owner = &s->lock_owner;
++    for (int i = 0; i < 6; i++) {
++        static const int irq[6] = { 4, 5, 6, 7, -1, IRQ_TIMER5 };
++
++        s->timer[i] = (Timer){ .s = s, .irq = irq[i],
++                               .t = timer_new_ns(QEMU_CLOCK_VIRTUAL, jl_timer_expired, &s->timer[i]) };
++    }
++    s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, os_tick, s);
++    if (s->trace) {
++        s->where = timer_new_ns(QEMU_CLOCK_VIRTUAL, bb_where, s);
++        timer_mod(s->where, 100 * SCALE_MS);
++    }
+     s->codec = timer_new_ns(QEMU_CLOCK_VIRTUAL, codec_block, s);
+     s->encoder = timer_new_ns(QEMU_CLOCK_VIRTUAL, encoder_step, s);
+     s->wdt = timer_new_ns(QEMU_CLOCK_VIRTUAL, wdt_expired, s);
+@@ -702,6 +986,10 @@ static void bb_init(MachineState *machine)
+     qemu_register_reset(bb_reset, s);
+ }
+ 
++static bool bb_get_trace(Object *o, Error **e) { return BLACKBOX_MACHINE(o)->trace; }
++static void bb_set_trace(Object *o, bool v, Error **e) { BLACKBOX_MACHINE(o)->trace = v; }
++static char *bb_get_deaf(Object *o, Error **e) { return g_strdup(BLACKBOX_MACHINE(o)->deaf); }
++static void bb_set_deaf(Object *o, const char *v, Error **e) { BLACKBOX_MACHINE(o)->deaf = g_strdup(v); }
+ static char *bb_get_link(Object *o, Error **e) { return g_strdup(BLACKBOX_MACHINE(o)->link_path); }
+ static void bb_set_link(Object *o, const char *v, Error **e) { BLACKBOX_MACHINE(o)->link_path = g_strdup(v); }
+ 
+@@ -712,9 +1000,11 @@ static void bb_class_init(ObjectClass *oc, const void *data)
+     mc->desc = "M-VAVE ANN BlackBox (JieLi AC791N)";
+     mc->init = bb_init;
+     mc->default_cpu_type = TYPE_PI32V2_R3_CPU;
+-    mc->max_cpus = 1;
++    mc->max_cpus = mc->min_cpus = mc->default_cpus = 2;
+     mc->no_floppy = mc->no_cdrom = mc->no_parallel = true;
+     object_class_property_add_str(oc, "link", bb_get_link, bb_set_link);
++    object_class_property_add_bool(oc, "trace", bb_get_trace, bb_set_trace);
++    object_class_property_add_str(oc, "deaf", bb_get_deaf, bb_set_deaf);
+ }
+ 
+ static const TypeInfo bb_type = {
+-- 
+2.53.0
+

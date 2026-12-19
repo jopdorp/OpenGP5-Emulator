@@ -1,13 +1,13 @@
-From 47e21dac48256b63bd18a223045fc5b42dd00b1e Mon Sep 17 00:00:00 2001
+From 97161dc5c179dbc65e6c28ec3760c8cdfd9007f2 Mon Sep 17 00:00:00 2001
 From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
 Date: Sat, 19 Dec 2026 08:38:05 +0100
-Subject: [PATCH 3/3] hw/pi32v2: add the M-VAVE ANN BlackBox machine
+Subject: [PATCH 3/7] hw/pi32v2: add the M-VAVE ANN BlackBox machine
 
 ---
  hw/pi32v2/Kconfig     |   5 +
- hw/pi32v2/blackbox.c  | 670 ++++++++++++++++++++++++++++++++++++++++++
+ hw/pi32v2/blackbox.c  | 731 ++++++++++++++++++++++++++++++++++++++++++
  hw/pi32v2/meson.build |   1 +
- 3 files changed, 676 insertions(+)
+ 3 files changed, 737 insertions(+)
  create mode 100644 hw/pi32v2/blackbox.c
 
 diff --git a/hw/pi32v2/Kconfig b/hw/pi32v2/Kconfig
@@ -25,15 +25,16 @@ index ceb5a4a33f..20a77ed6f7 100644
 +    depends on PI32V2
 diff --git a/hw/pi32v2/blackbox.c b/hw/pi32v2/blackbox.c
 new file mode 100644
-index 0000000000..ec84eb829c
+index 0000000000..de7c38f7cd
 --- /dev/null
 +++ b/hw/pi32v2/blackbox.c
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,731 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* M-VAVE ANN BlackBox: JieLi AC791N (WL82) with a pin-strapped I2S codec on
 + * ALNK0, an ST7789 240x240 panel on SPI1, keys on GPIO and a SARADC ladder.
-+ * Boots the plaintext app the way the SPL leaves it: XIP 0x02000000 = flash
-+ * offset app-base, PC 0x02000120, r0 = boot block 0x01C7FE08. Registers come
++ * -kernel is the flash as stored. Boots the app the way the SPL leaves it:
++ * XIP 0x02000000 = the app area decrypted, PC 0x02000120, r0 = the boot
++ * object at 0x01C7FE08 (FM-1 boot probe, pi32v2-isa). Registers come
 + * from the felucca BSP and the Disposition/Juice-Box board code, not a
 + * datasheet; blocks the firmware does not touch are plain storage, and an
 + * access outside every known block is logged as unimplemented. */
@@ -60,6 +61,7 @@ index 0000000000..ec84eb829c
 +    SRAM = 0x01c00000, SRAM_SIZE = 512 * KiB,
 +    XIP = 0x02000000, FLASH_SIZE = 1 * MiB,
 +    ENTRY = 0x02000120, BOOT_BLOCK = 0x01c7fe08, VECTORS = 0x01c7fe00,
++    CHIP_KEY = 0x980f, BOOT_TRIM = 0xf80a,
 +    LSFR = 0x10000, HSFR = 0x40000, CORE = 0x01ee0000, BLOCK_SIZE = 0x20000,
 +    IRQ_ALNK0 = 11, IRQ_SARADC = 24, IRQ_TIMER5 = 63, IRQ_SOFT0 = 120,
 +    FRAMES = 128, TICKS_PER_FRAME = 544,     /* 24 MHz / 544 = 44117.6 Hz */
@@ -79,7 +81,7 @@ index 0000000000..ec84eb829c
 +
 +struct BlackBox {
 +    MachineState parent;
-+    char *link_path, *app_base;
++    char *link_path;
 +    CPUState *cpu;
 +    MemoryRegion sram, flash, sfr[3];
 +    uint8_t reg[3][BLOCK_SIZE];      /* LSFR, HSFR, CORE storage */
@@ -102,9 +104,10 @@ index 0000000000..ec84eb829c
 +    uint8_t p33[0x800], p33_byte[3];
 +    unsigned p33_n;
 +    QEMUTimer *wdt;
-+    /* SPI0 NOR (ID and status only) and SPI1 ST7789 */
-+    uint8_t nor_cmd;
++    /* SPI0 NOR and SPI1 ST7789 */
++    uint8_t *nor, nor_cmd;
 +    unsigned nor_n;
++    uint32_t nor_addr, app_base;
 +    uint8_t lcd_cmd, lcd_arg[4];
 +    unsigned lcd_n, lcd_x, lcd_y, lcd_x0, lcd_x1, lcd_y0, lcd_y1;
 +    uint16_t lcd[LCD_H][LCD_W];
@@ -412,28 +415,54 @@ index 0000000000..ec84eb829c
 +    wr(s, 0, 0x3e08, v & ~0x12);   /* the transfer is done at once */
 +}
 +
-+/* SPI0 with the SFC off reaches the NOR: its JEDEC ID (EB6014, the V17
-+ * unit's) and status; CS is PD0 */
++/* SPI0 with the SFC off reaches the NOR as stored: its JEDEC ID (EB6014,
++ * the V17 unit's), status, read, fast read, program and erase; CS is PD0 */
 +
 +static uint8_t nor_byte(BlackBox *s, uint8_t b)
 +{
 +    static const uint8_t id[3] = { 0xeb, 0x60, 0x14 };
 +    unsigned n = s->nor_n++;
++    uint8_t c = s->nor_cmd;
 +
 +    if (!n) {
 +        s->nor_cmd = b;
 +        return 0xff;
 +    }
-+    return s->nor_cmd == 0x9f && n <= 3 ? id[n - 1] : s->nor_cmd == 0x05 ? 0 : 0xff;
++    if (c == 0x9f) {
++        return n <= 3 ? id[n - 1] : 0xff;
++    }
++    if (c == 0x05) {
++        return 0;
++    }
++    if (n <= 3) {
++        s->nor_addr = (s->nor_addr << 8 | b) & (FLASH_SIZE - 1);
++        if (n == 3 && (c == 0x20 || c == 0xd8)) {
++            uint32_t size = c == 0x20 ? 4 * KiB : 64 * KiB;
++
++            memset(s->nor + (s->nor_addr & -size), 0xff, size);
++        }
++        return 0xff;
++    }
++    if (c == 0x0b && n == 4) {
++        return 0xff;
++    }
++    if (c == 0x02) {
++        s->nor[s->nor_addr] &= b;
++    } else if (c != 0x03 && c != 0x0b) {
++        return 0xff;
++    }
++    b = s->nor[s->nor_addr];
++    s->nor_addr = (s->nor_addr + 1) & (FLASH_SIZE - 1);
++    return b;
 +}
 +
 +/* ST7789 on SPI1: D/C PB5 (1 data), CS PB1 low; RGB565 high byte first.
 + * INVON is the panel's normal state (IPS); the screen is the RAM as written. */
 +
-+static void lcd_byte(BlackBox *s, uint8_t b)
++static uint8_t lcd_byte(BlackBox *s, uint8_t b)
 +{
 +    if (pin_out(s, 1, 1)) {
-+        return;
++        return 0xff;
 +    }
 +    if (!pin_out(s, 1, 5)) {
 +        s->lcd_cmd = b;
@@ -442,7 +471,7 @@ index 0000000000..ec84eb829c
 +            s->lcd_x = s->lcd_x0;
 +            s->lcd_y = s->lcd_y0;
 +        }
-+        return;
++        return 0xff;
 +    }
 +    if (s->lcd_cmd == 0x2a || s->lcd_cmd == 0x2b) {
 +        if (s->lcd_n < 4) {
@@ -463,7 +492,7 @@ index 0000000000..ec84eb829c
 +    } else if (s->lcd_cmd == 0x2c || s->lcd_cmd == 0x3c) {
 +        if (!(s->lcd_n++ & 1)) {
 +            s->lcd_arg[0] = b;
-+            return;
++            return 0xff;
 +        }
 +        s->lcd[s->lcd_y][s->lcd_x] = s->lcd_arg[0] << 8 | b;
 +        if (++s->lcd_x > s->lcd_x1) {
@@ -473,22 +502,33 @@ index 0000000000..ec84eb829c
 +            }
 +        }
 +    }
++    return 0xff;
 +}
 +
-+/* SPI1: CON bit 15 done, bit 14 clear; BUF one byte; DMA ADR, CNT starts */
++/* SPI0/SPI1: CON bit 15 done, bit 12 receive; BUF one byte; DMA ADR, CNT
++ * starts it. SPI0 is the NOR, SPI1 the panel (transmit only). */
 +
-+static void spi1_write(BlackBox *s, hwaddr a, uint32_t v)
++static void spi_write(BlackBox *s, hwaddr a, uint32_t v)
 +{
-+    wr(s, 0, a, v);
-+    if (a == 0x1d08) {
-+        lcd_byte(s, v);
-+    } else if (a == 0x1d10) {
-+        g_autofree uint8_t *buf = g_malloc(v);
++    hwaddr base = a & ~0xff;
++    uint8_t (*dev)(BlackBox *, uint8_t) = base == 0x1c00 ? nor_byte : lcd_byte;
 +
-+        address_space_read(&address_space_memory, rd(s, 0, 0x1d0c),
-+                           MEMTXATTRS_UNSPECIFIED, buf, v);
++    wr(s, 0, a, v);
++    if ((a & 0xff) == 0x08) {
++        wr(s, 0, a, dev(s, v));
++    } else if ((a & 0xff) == 0x10) {
++        g_autofree uint8_t *buf = g_malloc(v);
++        hwaddr at = rd(s, 0, base + 0x0c);
++        bool rx = rd(s, 0, base) & 0x1000;
++
++        if (!rx) {
++            address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, buf, v);
++        }
 +        for (uint32_t i = 0; i < v; i++) {
-+            lcd_byte(s, buf[i]);
++            buf[i] = dev(s, rx ? 0xff : buf[i]);
++        }
++        if (rx) {
++            address_space_write(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, buf, v);
 +        }
 +    }
 +}
@@ -565,13 +605,11 @@ index 0000000000..ec84eb829c
 +    } else if (b == 0 && a == 0x3e08) {
 +        p33_write(s, v);
 +        return;
-+    } else if (b == 0 && a >= 0x1d00 && a < 0x1d14) {
-+        spi1_write(s, a, v);
++    } else if (b == 0 && (a & ~0x1ff) == 0x1c00 && (a & 0xff) < 0x14) {
++        spi_write(s, a, v);
 +        return;
 +    } else if (b == 0 && a == 0 && (v & 0x10)) {
 +        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
-+    } else if (b == 0 && a == 0x1c08) {
-+        v = nor_byte(s, v);
 +    } else if (b == 1 && a == 0x100c0 && (v & 1)) {
 +        s->nor_n = 0;                    /* flash CS high */
 +    } else if (b == 2 && a == 0xe240 && v == 0xe7) {
@@ -602,6 +640,15 @@ index 0000000000..ec84eb829c
 +BLOCK_OPS(2)
 +static const MemoryRegionOps *const sfr_ops[3] = { &sfr_ops0, &sfr_ops1, &sfr_ops2 };
 +
++/* JieLi ENC: XOR with a CRC-16/CCITT register stepped per byte */
++static void jl_enc(uint8_t *p, size_t n, uint16_t key)
++{
++    for (size_t i = 0; i < n; i++) {
++        p[i] ^= key;
++        key = key << 1 ^ (key & 0x8000 ? 0x1021 : 0);
++    }
++}
++
 +static void bb_reset(void *opaque)
 +{
 +    BlackBox *s = opaque;
@@ -609,6 +656,14 @@ index 0000000000..ec84eb829c
 +    cpu_reset(s->cpu);
 +    cpu_set_pc(s->cpu, ENTRY);
 +    cpu_env(s->cpu)->regs[0] = BOOT_BLOCK;
++    {
++        /* the SPL's boot object: its header copy, app base, XIP, key and trim */
++        uint32_t obj[14] = { BOOT_BLOCK + 24, s->app_base, XIP, BOOT_TRIM << 16 | CHIP_KEY, ~0u, ~0u };
++
++        memcpy(&obj[6], s->nor, 32);
++        jl_enc((uint8_t *)&obj[6], 32, 0xffff);
++        address_space_write(&address_space_memory, BOOT_BLOCK, MEMTXATTRS_UNSPECIFIED, obj, sizeof obj);
++    }
 +    memset(s->reg, 0, sizeof s->reg);
 +    memset(s->pending, 0, sizeof s->pending);
 +    for (int i = 0; i < 2; i++) {
@@ -624,25 +679,34 @@ index 0000000000..ec84eb829c
 +{
 +    BlackBox *s = BLACKBOX_MACHINE(machine);
 +    PI32V2CPU *cpu;
-+    uint64_t app_base = 0x4000;
-+    g_autofree uint8_t *flash = g_malloc0(FLASH_SIZE);
-+    ssize_t size;
++    uint8_t head[160], *xip;
 +
-+    if (s->app_base && (qemu_strtou64(s->app_base, NULL, 0, &app_base) ||
-+                        app_base >= FLASH_SIZE)) {
-+        error_report("blackbox: bad app-base %s", s->app_base);
++    s->nor = g_malloc(FLASH_SIZE);
++    memset(s->nor, 0xff, FLASH_SIZE);
++    if (!machine->kernel_filename || load_image_size(machine->kernel_filename, s->nor, FLASH_SIZE) < 0x1000) {
++        error_report("blackbox: -kernel takes the flash image (blackbox/fwsc.py)");
 +        exit(1);
 +    }
-+    if (!machine->kernel_filename ||
-+        (size = load_image_size(machine->kernel_filename, flash, FLASH_SIZE)) <= (ssize_t)app_base) {
-+        error_report("blackbox: -kernel takes a plaintext flash image (blackbox/fwsc.py)");
++    memcpy(head, s->nor, sizeof head);
++    for (int o = 0; o < sizeof head; o += 32) {
++        jl_enc(head + o, 32, 0xffff);
++        if (o && !memcmp(head + o + 16, "app_dir_head", 12)) {
++            s->app_base = ldl_le_p(head + o + 4) & (FLASH_SIZE - 1);
++        }
++    }
++    if (!s->app_base) {
++        error_report("blackbox: no app_dir_head in the flash header");
 +        exit(1);
 +    }
 +    memory_region_init_ram(&s->sram, NULL, "blackbox.sram", SRAM_SIZE, &error_fatal);
 +    memory_region_add_subregion(get_system_memory(), SRAM, &s->sram);
-+    memory_region_init_rom(&s->flash, NULL, "blackbox.xip", FLASH_SIZE - app_base, &error_fatal);
++    memory_region_init_rom(&s->flash, NULL, "blackbox.xip", FLASH_SIZE - s->app_base, &error_fatal);
 +    memory_region_add_subregion(get_system_memory(), XIP, &s->flash);
-+    memcpy(memory_region_get_ram_ptr(&s->flash), flash + app_base, size - app_base);
++    xip = memory_region_get_ram_ptr(&s->flash);
++    memcpy(xip, s->nor + s->app_base, FLASH_SIZE - s->app_base);
++    for (uint32_t o = 0; o < FLASH_SIZE - s->app_base; o += 32) {
++        jl_enc(xip + o, 32, CHIP_KEY ^ (o >> 2));    /* SFCENC, from the area's start */
++    }
 +    for (int b = 0; b < 3; b++) {
 +        memory_region_init_io(&s->sfr[b], NULL, sfr_ops[b], s, "blackbox.sfr", BLOCK_SIZE);
 +        memory_region_add_subregion(get_system_memory(), block_base[b], &s->sfr[b]);
@@ -671,8 +735,6 @@ index 0000000000..ec84eb829c
 +
 +static char *bb_get_link(Object *o, Error **e) { return g_strdup(BLACKBOX_MACHINE(o)->link_path); }
 +static void bb_set_link(Object *o, const char *v, Error **e) { BLACKBOX_MACHINE(o)->link_path = g_strdup(v); }
-+static char *bb_get_base(Object *o, Error **e) { return g_strdup(BLACKBOX_MACHINE(o)->app_base); }
-+static void bb_set_base(Object *o, const char *v, Error **e) { BLACKBOX_MACHINE(o)->app_base = g_strdup(v); }
 +
 +static void bb_class_init(ObjectClass *oc, const void *data)
 +{
@@ -684,7 +746,6 @@ index 0000000000..ec84eb829c
 +    mc->max_cpus = 1;
 +    mc->no_floppy = mc->no_cdrom = mc->no_parallel = true;
 +    object_class_property_add_str(oc, "link", bb_get_link, bb_set_link);
-+    object_class_property_add_str(oc, "app-base", bb_get_base, bb_set_base);
 +}
 +
 +static const TypeInfo bb_type = {
@@ -709,3 +770,6 @@ index 8fc8277fda..0e902c5742 100644
                                  'wl83-gpu.c', 'wl83-gpcnt.c'))
 +pi32v2_hw_ss.add(when: 'CONFIG_BLACKBOX', if_true: files('blackbox.c', 'pedal-link.c'))
  hw_arch += {'pi32v2': pi32v2_hw_ss}
+-- 
+2.53.0
+
