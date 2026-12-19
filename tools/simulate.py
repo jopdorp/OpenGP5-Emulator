@@ -177,7 +177,7 @@ class QemuPedal:
         subprocess.run([sys.executable, "-I", str(ROOT / self.name / "fwsc.py"), firmware, str(image)], check=True)
         return exe, image, pathlib.Path(firmware).stem, f"{self.name} {pathlib.Path(firmware).name}"
 
-    def args(self, a): return []
+    def args(self, a): return os.environ.get("QEMU_PEDAL_ARGS", "").split()  # e.g. "-machine trace=on -D boot.log"
 
     def script(self, w, line, bad):
         """peek ADDR LEN: guest memory, printed"""

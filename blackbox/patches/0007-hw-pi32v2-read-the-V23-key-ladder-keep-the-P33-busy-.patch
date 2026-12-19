@@ -1,0 +1,38 @@
+From ef75b29bda8b6d2a01a4d4b206e52ea9107693aa Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 10:46:31 +0100
+Subject: [PATCH 7/7] hw/pi32v2: read the V23 key ladder, keep the P33 busy
+ when it never answers
+
+---
+ hw/pi32v2/blackbox.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/hw/pi32v2/blackbox.c b/hw/pi32v2/blackbox.c
+index e9b92a4f15..42ac0b4ca4 100644
+--- a/hw/pi32v2/blackbox.c
++++ b/hw/pi32v2/blackbox.c
+@@ -402,8 +402,9 @@ static void bb_control(void *opaque, unsigned id, int32_t v)
+         [C_HOME] = { 0, 1 }, [C_FX] = { 0, 0 }, [C_AMP] = { 7, 9 }, [C_MOD] = { 7, 8 },
+         [C_LEFT] = { 0, 3 }, [C_RIGHT] = { 0, 2 }, [C_PUSH] = { 7, 6 },
+     };
+-    /* DLY, REV, CAB share PC10 (channel 9) through a resistor ladder */
+-    static const uint16_t ladder[] = { 700, 820, 550 };
++    /* DLY, REV, CAB share PC10 (channel 9) through a resistor ladder; V23 reads
++     * 680..719 DLY, 720..819 REV, 590..679 CAB, lower values as two or three keys */
++    static const uint16_t ladder[] = { 700, 770, 635 };
+ 
+     if (id == C_MASTER || id == C_BATTERY) {
+         s->adc[id == C_MASTER ? 2 : 8] = MIN(MAX(v, 0), 1023);
+@@ -472,7 +473,7 @@ static void p33_write(BlackBox *s, uint32_t v)
+             }
+         }
+     }
+-    wr(s, 0, 0x3e08, deaf(s, "p33") ? v : v & ~0x12);   /* the transfer is done at once */
++    wr(s, 0, 0x3e08, deaf(s, "p33") ? v | 2 : v & ~0x12);   /* the transfer is done at once */
+ }
+ 
+ /* JieLi ENC: XOR with a CRC-16/CCITT register stepped per byte */
+-- 
+2.53.0
+

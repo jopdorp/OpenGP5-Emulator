@@ -25,3 +25,11 @@
 - Disposition's passthrough is bit-exact: output = input delayed by 256 frames (two DMA halves) at MASTER 1023.
 - With the codec model taking each half exactly at 128 x 544 crystal ticks, the passthrough ISR takes 22 us
   (firmware `audio_max`), about 5,500 instructions at 4 ns each.
+- The stock V23 image boots on both cores at `-icount shift=1` (2 ns an instruction, shared by the two cores in turn:
+  about 250 MIPS each, near the chip's 240 MHz). A one-core image such as Disposition then runs twice as fast as the
+  chip, so its timing numbers are optimistic. Stock uses 64-frame audio halves; the codec model hands them to the host
+  in 128-frame blocks, one block of input latency.
+- `-machine trace=on -d guest_errors -D log`: every register access with guest time, runs of polling over 1 ms, both
+  cores' pc every 100 ms, watchdog resets. `-machine deaf=PART` (lcd, alnk, adc, p33, radio, trim, cache, core1,
+  tick, timers, usb, nor) makes one part never answer, for the hang table in blackbox-hardware.md.
+  `QEMU_PEDAL_ARGS="..." tools/simulate.py ...` passes these through.

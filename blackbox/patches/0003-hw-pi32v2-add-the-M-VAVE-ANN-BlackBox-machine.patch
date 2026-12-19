@@ -1,7 +1,7 @@
 From 97161dc5c179dbc65e6c28ec3760c8cdfd9007f2 Mon Sep 17 00:00:00 2001
 From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
 Date: Sat, 19 Dec 2026 08:38:05 +0100
-Subject: [PATCH 3/3] hw/pi32v2: add the M-VAVE ANN BlackBox machine
+Subject: [PATCH 3/7] hw/pi32v2: add the M-VAVE ANN BlackBox machine
 
 ---
  hw/pi32v2/Kconfig     |   5 +
@@ -770,3 +770,6 @@ index 8fc8277fda..0e902c5742 100644
                                  'wl83-gpu.c', 'wl83-gpcnt.c'))
 +pi32v2_hw_ss.add(when: 'CONFIG_BLACKBOX', if_true: files('blackbox.c', 'pedal-link.c'))
  hw_arch += {'pi32v2': pi32v2_hw_ss}
+-- 
+2.53.0
+
