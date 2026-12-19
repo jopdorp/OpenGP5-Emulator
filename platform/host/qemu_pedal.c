@@ -3,6 +3,7 @@
  * same samples on every run. Messages {u32 type, u32 bytes, payload}, host order: 'A' audio in / {u64
  * instructions, u32 late blocks, audio out}, 'C' {control, value}, 'S' screen, 'M' {address, length} memory.
  * Backend args after the image go to QEMU as they are. pedal_command "peek ADDR LEN" prints guest memory. */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -29,7 +30,7 @@ struct pedal {
 static int io(int fd, void *buf, size_t n, int out)
 {
     for (size_t done = 0; done < n;) {
-        ssize_t r = out ? write(fd, (char *)buf + done, n - done) : read(fd, (char *)buf + done, n - done);
+        ssize_t r = out ? send(fd, (char *)buf + done, n - done, MSG_NOSIGNAL) : read(fd, (char *)buf + done, n - done);
         if (r <= 0 && !(r < 0 && errno == EINTR)) return -1;
         if (r > 0) done += r;
     }
@@ -60,31 +61,34 @@ struct pedal *pedal_create(const char *image, int argc, char **argv)
     char dir[] = "/tmp/qemu-pedal-XXXXXX", link[sizeof addr.sun_path + 8], binary[1024];
     const char *home = getenv("HOME");
     struct pedal *p = calloc(1, sizeof *p);
-    int listener = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), n = 0, nargs = 0;
     struct pollfd wait = { .events = POLLIN };
 
-    if (!mkdtemp(dir)) { perror("mkdtemp"); return NULL; }
+    p->fd = p->pid = -1;
+    if (!mkdtemp(dir)) { perror("mkdtemp"); close(listener); pedal_destroy(p); return NULL; }
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s/link", dir);
     snprintf(link, sizeof link, "link=%s", addr.sun_path);
     snprintf(binary, sizeof binary, "%s%s", strncmp(qemu_pedal.binary, "~/", 2) ? "" : home,
              qemu_pedal.binary + (strncmp(qemu_pedal.binary, "~/", 2) ? 0 : 1));
-    if (bind(listener, (struct sockaddr *)&addr, sizeof addr) || listen(listener, 1)) { perror("pedal link"); return NULL; }
 
-    char **qargv = calloc(16 + argc, sizeof *qargv);
+    while (qemu_pedal.args[nargs]) nargs++;
+    char **qargv = calloc(1 + nargs + 11 + argc + 1, sizeof *qargv);
     qargv[n++] = binary;
     for (const char *const *a = qemu_pedal.args; *a; a++) qargv[n++] = (char *)*a;
     const char *fixed[] = { "-machine", link, "-kernel", image, "-display", "none", "-monitor", "none",
                             "-serial", "none", "-nodefaults" };
     for (unsigned i = 0; i < sizeof fixed / sizeof *fixed; i++) qargv[n++] = (char *)fixed[i];
     for (int i = 0; i < argc; i++) qargv[n++] = argv[i];
-    if (!(p->pid = fork())) {
+    if (bind(listener, (struct sockaddr *)&addr, sizeof addr) || listen(listener, 1)) perror("pedal link");
+    else if ((p->pid = fork()) < 0) perror("fork");
+    else if (!p->pid) {
         execv(binary, qargv);
         perror(binary);
         _exit(127);
     }
     free(qargv);
     wait.fd = listener;
-    p->fd = poll(&wait, 1, 30000) == 1 ? accept(listener, NULL, NULL) : -1;
+    p->fd = p->pid > 0 && poll(&wait, 1, 30000) == 1 ? accept4(listener, NULL, NULL, SOCK_CLOEXEC) : -1;
     close(listener);
     unlink(addr.sun_path);
     rmdir(dir);

@@ -4,13 +4,15 @@
 set -e
 FORK=https://github.com/ghhccghk/qemu-pi32v2
 PIN=9d0e4ae2a9
-DIR=${BLACKBOX_QEMU:-$HOME/.cache/blackbox-qemu}
+DIR=$HOME/.cache/blackbox-qemu
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$DIR"
-if [ ! -d "$DIR/qemu" ]; then
-    git clone -q -b pi32v2 "$FORK" "$DIR/qemu"
-    git -C "$DIR/qemu" checkout -q -b blackbox "$PIN"
+STAMP=$(cat "$HERE"/patches/*.patch | sha256sum | cut -c1-16)
+[ -d "$DIR/qemu" ] || git clone -q -b pi32v2 "$FORK" "$DIR/qemu"
+if [ "$(cat "$DIR/patches.stamp" 2>/dev/null)" != "$STAMP" ]; then
+    git -C "$DIR/qemu" checkout -q -B blackbox "$PIN"
     git -C "$DIR/qemu" am -q "$HERE"/patches/*.patch
+    echo "$STAMP" > "$DIR/patches.stamp"
 fi
 mkdir -p "$DIR/build"
 cd "$DIR/build"

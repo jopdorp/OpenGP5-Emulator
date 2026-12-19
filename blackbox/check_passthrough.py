@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end check of the BlackBox machine with Disposition's passthrough build (blackbox/NOTES.md):
+"""End-to-end check of the BlackBox machine with Disposition's passthrough build
+(https://github.com/guysoft/disposition-mvave-blackbox-pedal, `make` with its default MODE=passthrough; the build
+directory has both files):
 
   python3 blackbox/check_passthrough.py <build dir with disposition-v17-passthrough-960.fwsc and app.symbols>
 
@@ -39,7 +41,8 @@ def main(build):
         y = pcm(d / "y.wav")
     peeks = [int.from_bytes(bytes.fromhex("".join(l.split()[2:])), "little") for l in r.stdout.splitlines() if l.startswith("peek")]
     fw = dict(zip(counters, peeks))
-    start = next(i for i, v in enumerate(y) if v)                   # the firmware unmutes once it runs
+    start = next((i for i, v in enumerate(y) if v), None)           # the firmware unmutes once it runs
+    if start is None: sys.exit("FAIL: the output is silent")
     window = range(start + 1000, len(y) - 1000)
     delay = min(range(0, 2048), key=lambda k: sum(abs(y[i] - x[i - k]) for i in window[:2000:7]))
     sxy = sum(y[i] * x[i - delay] for i in window); sxx = sum(x[i - delay] ** 2 for i in window)

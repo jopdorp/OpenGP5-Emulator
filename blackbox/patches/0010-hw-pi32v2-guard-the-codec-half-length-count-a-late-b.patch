@@ -1,0 +1,84 @@
+From f907308eed5a127461d784a158f22ecf413eacea Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 13:28:39 +0100
+Subject: [PATCH] hw/pi32v2: guard the codec half length, count a late block
+ once, log unknown accesses only with -d unimp
+
+Also names the sources by URL.
+---
+ hw/pi32v2/blackbox.c | 31 ++++++++++++++++++++++---------
+ 1 file changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/hw/pi32v2/blackbox.c b/hw/pi32v2/blackbox.c
+index 42ac0b4ca4..2c15090917 100644
+--- a/hw/pi32v2/blackbox.c
++++ b/hw/pi32v2/blackbox.c
+@@ -6,7 +6,14 @@
+  * object at 0x01C7FE08 (FM-1 boot probe, pi32v2-isa). Registers come
+  * from the felucca BSP and the Disposition/Juice-Box board code, not a
+  * datasheet; blocks the firmware does not touch are plain storage, and an
+- * access outside every known block is logged as unimplemented. */
++ * access outside every known block is logged as unimplemented.
++ * pi32v2-isa: https://github.com/jvitkauskas/pi32v2-isa
++ * felucca BSP: https://github.com/hugelton/felucca-bsp
++ * Disposition: https://github.com/guysoft/disposition-mvave-blackbox-pedal
++ * Juice-Box: https://github.com/JPMViana/juicebox-nam-player
++ * fm1-emu: https://github.com/joakimeriksson/fm1-emu
++ * CHIP_KEY is in Disposition's vendor/platform/tools/blackbox_pkg.py,
++ * BOOT_TRIM in fm1-emu's crates/fm1-soc/src/fwsc.rs. */
+ #include "qemu/osdep.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+@@ -262,7 +269,7 @@ static unsigned codec_step(BlackBox *s)
+ {
+     unsigned len = lduw_le_p(&s->reg[0][0x2e20]);
+ 
+-    return (s->reg[0][0x2e01] & 8) && len && FRAMES % (len / 2) == 0 ? len / 2 : FRAMES;
++    return (s->reg[0][0x2e01] & 8) && len >= 2 && FRAMES % (len / 2) == 0 ? len / 2 : FRAMES;
+ }
+ 
+ static int64_t codec_deadline(BlackBox *s)
+@@ -293,6 +300,18 @@ static void codec_block(void *opaque)
+     } else {
+         hwaddr tx = rd(s, 0, 0x2e10) + s->half * n * 8;
+         hwaddr rx = rd(s, 0, 0x2e14) + s->half * n * 8;
++        bool missed = false;
++
++        for (int ch = 0; ch < 4; ch++) {
++            if (con1 >> (4 * ch) & 1) {
++                missed |= *con2 & (0x10 << ch);     /* the last half was never taken */
++                *con2 |= 0x10 << ch;
++            }
++        }
++        s->late += missed;
++        if (s->pos + n > FRAMES) {                  /* LEN changed while running */
++            s->pos = 0;
++        }
+ 
+         address_space_read(&address_space_memory, tx, MEMTXATTRS_UNSPECIFIED, words, n * 8);
+         for (int i = 0; i < n * 2; i++) {
+@@ -313,12 +332,6 @@ static void codec_block(void *opaque)
+                 pedal_link_exchange(s->link, s->hout, s->hin, FRAMES, s->late);
+             }
+         }
+-        for (int ch = 0; ch < 4; ch++) {
+-            if (con1 >> (4 * ch) & 1) {
+-                s->late += !!(*con2 & (0x10 << ch)); /* the last half was never taken */
+-                *con2 |= 0x10 << ch;
+-            }
+-        }
+         s->half ^= 1;
+         bb_irq(s, IRQ_ALNK0, (*con2 & 0xf0) && !deaf(s, "alnk"));
+     }
+@@ -677,7 +690,7 @@ static void bb_log(BlackBox *s, int b, hwaddr a, uint64_t v, bool write)
+     if (unknown && !g_hash_table_add(s->logged, GUINT_TO_POINTER(((block_base[b] + a) * 2 + write) ^ pc << 7))) {
+         unknown = false;
+     }
+-    if (unknown || (write && s->trace)) {
++    if ((unknown && qemu_loglevel_mask(LOG_UNIMP)) || (write && s->trace)) {
+         qemu_log("blackbox%s: %d %08x %s 0x%" HWADDR_PRIx " = 0x%" PRIx64 " t=%.6f\n", unknown ? " unknown" : "",
+                  core, pc, write ? "w" : "r", block_base[b] + a, v, guest_s());
+     }
+-- 
+2.53.0
+

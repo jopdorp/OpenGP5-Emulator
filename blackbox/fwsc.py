@@ -3,7 +3,7 @@
 
   python3 -I blackbox/fwsc.py PACKAGE.fwsc OUT.bin
 
-The package format (JieLi UFW, ENC stream cipher) is the one Disposition's
+The package format (JieLi UFW, ENC stream cipher) is the one Disposition's (https://github.com/guysoft/disposition-mvave-blackbox-pedal)
 vendor/platform/tools/blackbox_pkg.py and fm1pkg_make.py read; this only decodes, checking the CRCs on the way.
 Reads the file as data, never runs anything from it."""
 import struct, sys
