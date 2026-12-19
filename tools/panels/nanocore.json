@@ -1,0 +1,24 @@
+{
+  "id": "nanocore", "name": "LIVTRA Nanocore",
+  "screen": { "w": 320, "h": 240, "colour": "rgb565", "at": [30, 25], "width": 315 },
+  "power": ["power"],
+  "panel": { "size": [496, 306],
+             "layout": "NANOCORE User Manual (CN): cover drawing (PDF page 1) and panel introduction, page -02- (PDF page 4); power key on the top edge" },
+  "controls": [
+    { "id": "master",   "kind": "push_encoder", "label": "MASTER",   "at": [430, 68],  "r": 42 },
+    { "id": "selector", "kind": "push_encoder", "label": "SELECTOR", "at": [428, 228], "r": 42, "print": "above" },
+    { "id": "power",    "kind": "key",          "label": "POWER",    "at": [385, -5],  "size": [40, 10], "print": "none" }
+  ],
+  "map": {
+    "std": [
+      ["selector", "turn", "SELECT"], ["selector", "short", "OK"], ["selector", "long", "BACK"],
+      ["master", "turn", "VOLUME"], ["master", "short", "HOME"], ["master", "long", "SAVE"]
+    ],
+    "home": [["selector", "turn", "PATCH_STEP"], ["selector", "short", "OK"], ["selector", "long", "MENU"]],
+    "play": [["selector", "turn_pushed", "MOVE"], ["selector", "long", "TOGGLE"]],
+    "looper": [["selector", "*", "LOOP", 0], ["master", "*", "LOOP", 1], ["selector+master", "long", "LOOPER"],
+               ["selector", "turn", "PATCH_STEP"]],
+    "tuner": [["selector", "short", "OK"], ["selector", "long", "BACK"]],
+    "metro": [["master", "short", "TAP"]]
+  }
+}

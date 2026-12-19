@@ -1,0 +1,37 @@
+{
+  "id": "blackbox", "name": "M-VAVE BlackBox",
+  "screen": { "w": 240, "h": 240, "colour": "rgb565", "at": [85, 18], "width": 130 },
+  "power": [],
+  "panel": { "size": [300, 280], "prints": [[150, 240, "TUNER"]], "approximate": true,
+             "layout": "no manual or product drawing found; arrangement after the browser emulator of github.com/guysoft/disposition-mvave-blackbox-pedal (emulator/index.html, style.css): MASTER left of the screen, PARA right, a row of HOME FX AMP MOD DLY REV CAB, two footswitches" },
+  "controls": [
+    { "id": "fs_1",   "kind": "footswitch",   "label": "1",      "at": [70, 240],  "r": 26 },
+    { "id": "fs_2",   "kind": "footswitch",   "label": "2",      "at": [230, 240], "r": 26 },
+    { "id": "para",   "kind": "push_encoder", "label": "PARA",   "at": [254, 83],  "r": 25 },
+    { "id": "master", "kind": "analog_knob",  "label": "MASTER", "at": [46, 83],   "r": 25, "volume": true },
+    { "id": "home",   "kind": "key", "label": "HOME", "at": [45, 178],  "size": [30, 16] },
+    { "id": "fx",     "kind": "key", "label": "FX",   "at": [80, 178],  "size": [30, 16] },
+    { "id": "amp",    "kind": "key", "label": "AMP",  "at": [115, 178], "size": [30, 16] },
+    { "id": "mod",    "kind": "key", "label": "MOD",  "at": [150, 178], "size": [30, 16] },
+    { "id": "dly",    "kind": "key", "label": "DLY",  "at": [185, 178], "size": [30, 16] },
+    { "id": "rev",    "kind": "key", "label": "REV",  "at": [220, 178], "size": [30, 16] },
+    { "id": "cab",    "kind": "key", "label": "CAB",  "at": [255, 178], "size": [30, 16] }
+  ],
+  "map": {
+    "std": [
+      ["para", "turn", "SELECT"], ["para", "turn_pushed", "MOVE"], ["para", "short", "OK"], ["para", "long", "BACK"],
+      ["fx", "short", "JUMP_KIND", "fx"], ["amp", "short", "JUMP_KIND", "amp"], ["mod", "short", "JUMP_KIND", "mod"],
+      ["dly", "short", "JUMP_KIND", "dly"], ["rev", "short", "JUMP_KIND", "rev"], ["cab", "short", "JUMP_KIND", "cab"],
+      ["fx", "long", "TOGGLE_KIND", "fx"], ["amp", "long", "TOGGLE_KIND", "amp"], ["mod", "long", "TOGGLE_KIND", "mod"],
+      ["dly", "long", "TOGGLE_KIND", "dly"], ["rev", "long", "TOGGLE_KIND", "rev"], ["cab", "long", "TOGGLE_KIND", "cab"],
+      ["home", "short", "HOME"], ["home", "long", "SAVE"],
+      ["fs_1", "short", "FOOT", 0], ["fs_2", "short", "FOOT", 1],
+      ["fs_1+fs_2", "short", "TUNER"], ["fs_1+fs_2", "long", "LOOPER"]
+    ],
+    "play": [["para", "long", "TOGGLE"], ["home", "short", "MENU"]],
+    "knobs": [["para", "long", "ASSIGN"]],
+    "metro": [["fs_1", "press", "TAP"]],
+    "looper": [["fs_1", "*", "LOOP", 0], ["fs_2", "*", "LOOP", 1], ["fs_1+fs_2", "cancel", "LOOP"]],
+    "tuner": [["fs_1", "press", "BACK"], ["fs_2", "press", "BACK"]]
+  }
+}
