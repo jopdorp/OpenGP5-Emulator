@@ -5,7 +5,8 @@
 
 The pedal boots for 12 s, then 2 s of two tones go in through tools/simulate.py --pedal nanocore. The stock default
 preset (no amp profile, no IR) must give the input back on the jack and both headphone sides at the firmware's fixed
-x0.5 within 1e-4, within one 24-bit step of the measured gain, and the firmware's own overrun counter must stay 0. Prints delay, gain and error."""
+x0.5 within 1e-4, 160 frames late, within one 24-bit step of the measured gain, with no late block and the
+firmware's own overrun counter at 0. Prints delay, gain and error."""
 import math, pathlib, re, shutil, struct, subprocess, sys, tempfile, wave
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -37,7 +38,8 @@ def main(fmu, flash):
         print(r.stdout + r.stderr, end="")
         if r.returncode: sys.exit("simulate.py failed")
         outs = pcm(d / "y.wav")
-    overruns = int.from_bytes(bytes.fromhex("".join(next(l for l in r.stdout.splitlines() if l.startswith("peek")).split()[2:])), "little")
+    peek = next((l for l in r.stdout.splitlines() if l.startswith("peek")), None)
+    overruns = int.from_bytes(bytes.fromhex("".join(peek.split()[2:])), "little") if peek else -1
     late = int(re.search(r"(\d+) late", r.stderr).group(1))
     window = range(int(RATE * (BOOT + 0.2)), len(outs[0]) - 1000)
     ok = overruns == 0 and late == 0
@@ -46,7 +48,7 @@ def main(fmu, flash):
         gain = sum(y[i] * x[i - delay] for i in window) / sum(x[i - delay] ** 2 for i in window)
         err = max(abs(y[i] - gain * x[i - delay]) for i in window)
         print(f"{name}: delay {delay} frames, gain {gain:.6f}, max error {err:.1f} LSB of 24-bit")
-        ok &= abs(gain - 0.5) < 1e-4 and err <= 1
+        ok &= delay == 160 and abs(gain - 0.5) < 1e-4 and err <= 1
     print(f"firmware overruns {overruns}, machine late {late}")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
