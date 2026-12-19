@@ -115,6 +115,14 @@ model. The device takes a command header alone in one transport round and the co
 the 760 KB os FIT takes 1.6 s of guest time. The SDK's NOR path keeps no CRC: GET_FWC_CRC answers 0 whatever arrived,
 so nothing on either side notices a corrupted transfer.
 
+Failure cases (one run each, stock written over stock from upgrade mode, power cut = the process killed the moment
+the NOR file shows the block erased): a cut before the first erase or after the last block boots normally; a cut
+that erases the FIT header gives "Not found FIT" and the first stage's UART console, USB silent, so it takes three
+more power-ons to reach upgrade; a hole inside the application (cut mid-write, or a short file) makes it fault into
+watchdog resets every 0.3 s, and the third reset enters upgrade by itself; a bad CRC or a wrong file is written as
+sent. Every case came back over USB with stock written. A cut in the application's first-boot settings format (sector
+0x114000, 1 of 16 pages written) boots normally and leaves the sector as cut.
+
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 
 1. 3 ms: ADC calibration (ADCIM CALCSR busy must clear; no timeout, the watchdog is not armed yet), then the SID/eFuse
