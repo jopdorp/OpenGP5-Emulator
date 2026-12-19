@@ -1,6 +1,7 @@
 /* The M-VAVE ANN BlackBox as a QEMU machine (blackbox/, hw/pi32v2/blackbox.c in the QEMU tree). Controls in the
- * machine's order. 24 MHz / 544 = 44117.6 Hz, given as 44118 like the stock firmware; 128 frames a DMA half.
- * The CPU counts one instruction per 4 ns (icount shift 2), near the measured 240 MHz. */
+ * machine's order. 24 MHz / 544 = 44117.6 Hz, given as 44118 like the stock firmware; a host block is 128 frames.
+ * One instruction per 2 ns across both cores (icount shift 1): QEMU runs them in turn on one clock, so each of
+ * the stock firmware's two busy cores gets ~250 MIPS, near the chip's 240 MHz; a one-core image gets twice that. */
 #include "pedal.h"
 #include "qemu_pedal.h"
 
@@ -28,9 +29,9 @@ static uint32_t rgb565(const uint8_t *p)
     return ((v >> 11) * 255 / 31) << 16 | ((v >> 5 & 63) * 255 / 63) << 8 | (v & 31) * 255 / 31;
 }
 
-static const char *const args[] = { "-M", "blackbox", "-icount", "shift=2,sleep=off", 0 };
+static const char *const args[] = { "-M", "blackbox", "-icount", "shift=1,sleep=off", 0 };
 
 const struct qemu_pedal qemu_pedal = {
     .binary = "~/.cache/blackbox-qemu/build/qemu-system-pi32v2", .args = args,
-    .cycles_budget = 725333, .bytes_per_pixel = 2, .rgb = rgb565,
+    .cycles_budget = 1450666, .bytes_per_pixel = 2, .rgb = rgb565,
 };

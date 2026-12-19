@@ -1,7 +1,7 @@
 From 8aec6cb601a82f223d1f305ad404af46252b53c1 Mon Sep 17 00:00:00 2001
 From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
 Date: Sat, 19 Dec 2026 08:38:05 +0100
-Subject: [PATCH 2/3] hw/pi32v2: add the pedal link
+Subject: [PATCH 2/7] hw/pi32v2: add the pedal link
 
 ---
  hw/pi32v2/pedal-link.c | 113 +++++++++++++++++++++++++++++++++++++++++
@@ -156,3 +156,6 @@ index 0000000000..16ce8fadc3
 +                         unsigned frames, uint32_t late);
 +
 +#endif
+-- 
+2.53.0
+

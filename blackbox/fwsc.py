@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""A BlackBox update package (.fwsc) or a bare app.bin -> the plaintext 1 MiB flash image the QEMU machine boots.
+"""A BlackBox update package (.fwsc) -> the 1 MiB flash image, as stored on the chip, that the QEMU machine boots.
 
-  python3 -I blackbox/fwsc.py IMAGE OUT.bin      prints the app base (0x4000 V17/V20, 0x6000 V23)
+  python3 -I blackbox/fwsc.py PACKAGE.fwsc OUT.bin
 
-The package format (JieLi UFW, ENC stream cipher, SFC cipher with chip key 0x980F) is the one Disposition's
+The package format (JieLi UFW, ENC stream cipher) is the one Disposition's
 vendor/platform/tools/blackbox_pkg.py and fm1pkg_make.py read; this only decodes, checking the CRCs on the way.
 Reads the file as data, never runs anything from it."""
 import struct, sys
@@ -45,28 +45,9 @@ def flash_bin(raw):
     check(False, "no flash.bin")
 
 
-def plaintext(flash):
-    top = bytearray(flash[:160])
-    for off in range(0, 160, 32):
-        enc(top, off, 32)
-    base = next(int.from_bytes(top[o + 4:o + 8], "little") for o in range(32, 160, 32)
-                if top[o + 16:o + 28] == b"app_dir_head")
-    area = bytearray(flash[base:])
-    for i in range(0, len(area), 32):                      # SFC: ENC per 32 bytes, key ^ (offset >> 2)
-        enc(area, i, min(32, len(area) - i), 0x980F ^ (i >> 2))
-    check(area[16:29] == b"app_area_head" and crc16(area[2:32]) == int.from_bytes(area[:2], "little"),
-          "app area does not decrypt with key 0x980F")
-    return base, flash[:base] + bytes(area)
-
-
 def main(src, dst):
-    raw = open(src, "rb").read()
-    if raw[:4] == b"\x04\x81\x80\x00":                      # a bare open app.bin (goto +4; rts)
-        base, image = 0x4000, b"\xff" * 0x4120 + raw
-    else:
-        base, image = plaintext(flash_bin(raw))
+    image = flash_bin(open(src, "rb").read())
     open(dst, "wb").write(image + b"\xff" * (0x100000 - len(image)))
-    print(hex(base))
 
 
 if __name__ == "__main__":

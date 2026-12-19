@@ -1,0 +1,172 @@
+From 7d84b5e6b44722c657c6643c4272fa91d473f522 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 10:46:31 +0100
+Subject: [PATCH 6/7] target/pi32v2: add float min, max and multiply-add, and
+ the 64-bit shift-round
+
+---
+ target/pi32v2/cpu.c       | 25 +++++++++++++++++++++++++
+ target/pi32v2/decode.c    | 13 ++++++++++++-
+ target/pi32v2/decode.h    |  1 +
+ target/pi32v2/helper.h    |  1 +
+ target/pi32v2/translate.c | 32 ++++++++++++++++++++++++++++++--
+ 5 files changed, 69 insertions(+), 3 deletions(-)
+
+diff --git a/target/pi32v2/cpu.c b/target/pi32v2/cpu.c
+index df147915f3..96e97f3dd7 100644
+--- a/target/pi32v2/cpu.c
++++ b/target/pi32v2/cpu.c
+@@ -116,6 +116,25 @@ static bool pi32v2_has_work(CPUState *cs)
+            (env->icfg & PI32V2_ICFG_GATES) == PI32V2_ICFG_GATES && !env->in_irq;
+ }
+ 
++/* bit 32 of the result is the carry: the source's rounding bit */
++uint64_t HELPER(pi32v2_shift_round)(uint32_t lo, uint32_t hi, uint32_t ctl)
++{
++    unsigned n = ctl & 63, mode = ctl >> 7;
++    bool arithmetic = ctl & 0x40;
++    uint64_t v = (uint64_t)hi << 32 | lo;
++    __int128 x = arithmetic ? (__int128)(int64_t)v : (__int128)v, q = x >> n;
++    __int128 rest = x - (q << n), half = n ? (__int128)1 << (n - 1) : 0;
++    __int128 lowest = arithmetic ? INT32_MIN : 0, highest = arithmetic ? INT32_MAX : UINT32_MAX;
++    bool carry = n && ((v >> (n - 1)) & 1);
++
++    if (n && (rest > half || (rest == half &&
++              (mode == 0 || (mode == 1 && (q & 1)) || (mode == 2 && x >= 0) || (mode == 3 && x < 0))))) {
++        q++;
++    }
++    q = q < lowest ? lowest : q > highest ? highest : q;
++    return (uint32_t)q | (uint64_t)carry << 32;
++}
++
+ uint32_t HELPER(pi32v2_fp32)(uint32_t op, uint32_t left, uint32_t right)
+ {
+     static const FloatRoundMode signed_rounding[] = {
+@@ -163,6 +182,12 @@ uint32_t HELPER(pi32v2_fp32)(uint32_t op, uint32_t left, uint32_t right)
+     case PI32V2_FDIV:
+         result = float32_div(left, right, &status);
+         break;
++    case PI32V2_FMIN:
++        result = float32_minnum(left, right, &status);
++        break;
++    case PI32V2_FMAX:
++        result = float32_maxnum(left, right, &status);
++        break;
+     default:
+         g_assert_not_reached();
+     }
+diff --git a/target/pi32v2/decode.c b/target/pi32v2/decode.c
+index 5b8f4024ea..49b5fa1bb8 100644
+--- a/target/pi32v2/decode.c
++++ b/target/pi32v2/decode.c
+@@ -391,7 +391,8 @@ PI32V2Insn pi32v2_decode(const uint16_t *words)
+     case PI32V2_FTOU_TRUNC:
+     case PI32V2_FTOF_TRUNC: {
+         static const PI32V2Opcode arithmetic[] = {
+-            PI32V2_FADD, PI32V2_FSUB, PI32V2_FMUL, PI32V2_FDIV,
++            PI32V2_FADD, PI32V2_FSUB, PI32V2_FMUL, PI32V2_FDIV, PI32V2_ILLEGAL,
++            PI32V2_FMIN, PI32V2_FMAX, PI32V2_FMADD, PI32V2_FMSUB,
+         };
+         static const PI32V2Opcode signed_conversion[] = {
+             PI32V2_FTOI_EVEN, PI32V2_FTOI_TRUNC, PI32V2_FTOI_CEIL,
+@@ -2351,6 +2352,16 @@ static PI32V2Insn decode_family(const uint16_t *words)
+     PI32V2Insn insn = { .op = PI32V2_ILLEGAL };
+     unsigned cond = first & 15;
+ 
++    if (first == 0xe1d2) {
++        /* imm: shift 0..63, bit 6 arithmetic, bits 8:7 how a tie rounds */
++        insn.op = PI32V2_SHIFT_ROUND;
++        insn.rd = words[1] >> 12;
++        insn.rs = ((words[1] >> 5) & 7) * 2;
++        insn.imm = ((words[1] >> 4) & 0x30) | (words[1] & 15) | ((words[1] >> 5) & 0x40) |
++                   ((words[1] >> 2) & 0x100) | ((words[1] << 3) & 0x80);
++        return insn;
++    }
++
+     if ((first & 0xe000) == 0xc000 || (first & 0xf800) == 0xf000) {
+         bool wide = first & 0x2000;
+         uint16_t a[3] = { wide ? first & ~0x1000 : first & 0x1fff, words[1] };
+diff --git a/target/pi32v2/decode.h b/target/pi32v2/decode.h
+index 2bbfbc71e9..840ec92ad2 100644
+--- a/target/pi32v2/decode.h
++++ b/target/pi32v2/decode.h
+@@ -377,6 +377,7 @@ typedef enum PI32V2Opcode {
+     PI32V2_ADD_RRR_LD_BU_POST_PAR,
+     PI32V2_ADD_RRR_ST_H_PAR,
+     PI32V2_BFUGT_RR, PI32V2_BFLE_RR, PI32V2_IFF_RR, PI32V2_LD_HS_PRE,
++    PI32V2_FMIN, PI32V2_FMAX, PI32V2_FMADD, PI32V2_FMSUB, PI32V2_SHIFT_ROUND,
+ } PI32V2Opcode;
+ 
+ typedef enum PI32V2PairShift {
+diff --git a/target/pi32v2/helper.h b/target/pi32v2/helper.h
+index a76a3b8f9c..7dc1aa4d89 100644
+--- a/target/pi32v2/helper.h
++++ b/target/pi32v2/helper.h
+@@ -5,6 +5,7 @@ DEF_HELPER_1(pi32v2_rti, void, env)
+ DEF_HELPER_1(pi32v2_lockset, void, env)
+ DEF_HELPER_1(pi32v2_lockclr, void, env)
+ DEF_HELPER_1(pi32v2_idle, void, env)
++DEF_HELPER_FLAGS_3(pi32v2_shift_round, TCG_CALL_NO_RWG_SE, i64, i32, i32, i32)
+ DEF_HELPER_FLAGS_3(pi32v2_fp32, TCG_CALL_NO_SIDE_EFFECTS, i32, i32, i32, i32)
+ DEF_HELPER_FLAGS_3(pi32v2_fp32_branch, TCG_CALL_NO_SIDE_EFFECTS,
+                    i32, i32, i32, i32)
+diff --git a/target/pi32v2/translate.c b/target/pi32v2/translate.c
+index d2d973e819..0d8e61966c 100644
+--- a/target/pi32v2/translate.c
++++ b/target/pi32v2/translate.c
+@@ -988,6 +988,20 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+         tcg_gen_umin_i32(regs[insn.rd], regs[insn.rs],
+                         tcg_constant_i32(UINT16_MAX));
+         goto set_nz;
++    case PI32V2_SHIFT_ROUND: {
++        TCGv_i64 result = tcg_temp_new_i64();
++        TCGv_i32 carry = tcg_temp_new_i32();
++
++        gen_helper_pi32v2_shift_round(result, regs[insn.rs], regs[insn.rs + 1],
++                                      tcg_constant_i32(insn.imm));
++        tcg_gen_extr_i64_i32(regs[insn.rd], carry, result);
++        nz = gen_nz(regs[insn.rd]);
++        tcg_gen_shli_i32(carry, carry, 1);
++        tcg_gen_andi_i32(flags, flags, PI32V2_FLAG_V);
++        tcg_gen_or_i32(flags, flags, nz);
++        tcg_gen_or_i32(flags, flags, carry);
++        break;
++    }
+     case PI32V2_SAT16_S:
+         tcg_gen_smax_i32(regs[insn.rd], regs[insn.rs],
+                         tcg_constant_i32(INT16_MIN));
+@@ -2104,6 +2118,10 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+     case PI32V2_FSUB:
+     case PI32V2_FMUL:
+     case PI32V2_FDIV:
++    case PI32V2_FMIN:
++    case PI32V2_FMAX:
++    case PI32V2_FMADD:
++    case PI32V2_FMSUB:
+     case PI32V2_UTOF:
+     case PI32V2_ITOF:
+     case PI32V2_FTOI_EVEN:
+@@ -2128,8 +2146,18 @@ static void pi32v2_tr_insn(DisasContextBase *db, CPUState *cs)
+                 tcg_gen_qemu_ld_i32(loaded, addr, 0, MO_LEUL);
+             }
+         }
+-        gen_helper_pi32v2_fp32(regs[insn.rd], tcg_constant_i32(insn.op),
+-                              regs[insn.rs], regs[insn.extra]);
++        if (insn.op == PI32V2_FMADD || insn.op == PI32V2_FMSUB) {
++            TCGv_i32 product = tcg_temp_new_i32();
++
++            gen_helper_pi32v2_fp32(product, tcg_constant_i32(PI32V2_FMUL),
++                                  regs[insn.rs], regs[insn.extra]);
++            gen_helper_pi32v2_fp32(regs[insn.rd],
++                                  tcg_constant_i32(insn.op == PI32V2_FMADD ? PI32V2_FADD : PI32V2_FSUB),
++                                  regs[insn.rd], product);
++        } else {
++            gen_helper_pi32v2_fp32(regs[insn.rd], tcg_constant_i32(insn.op),
++                                  regs[insn.rs], regs[insn.extra]);
++        }
+         if (loaded && mem.rd != insn.rd) {
+             tcg_gen_mov_i32(regs[mem.rd], loaded);
+         }
+-- 
+2.53.0
+
