@@ -40,11 +40,13 @@
   `ftof` of a NaN gives a quiet NaN with its sign; `rmw` register shifts use the count's low 8 bits; one `rep` runs at
   most 32 times (from 32 up `(count & 31) + 1`, the rest stays in the register); `pop.srmask` (`E950`) decodes.
 - The firmware sign-extends the 24-bit RX word itself, so the codec model leaves the top byte zero.
-- AMP and CAB on stock V23 are models the PC editor writes into the USR flash bank (flash 0xBF000..0xFF000, magic
+- AMP and CAB on stock V23 are model data in the USR flash bank (flash 0xBF000..0xFF000, magic
   `AM2`/`AM3`/`AM4`/`CAB`/`LMT`); the update package does not carry them, so with that bank erased the AMP slot passes
   the signal through unchanged and its Gain does nothing.
-- MASTER on V23: the firmware reads ADC channel 2 into a 0..100 value and posts a UI event for it, but the home page
-  drops that event and nothing in the audio path reads the value, so neither VOL nor the level follows it.
+- MASTER on V23 (ADC channel 2) sets the output level linearly; the VOL figure on the home page is the preset volume
+  and does not follow it. Before the pair fix it did nothing.
+- MW-OCD measures as a pass-through too (the MW drives probably also come from the USR bank); Compress, Chorus and
+  the Analog delay act. With the Analog delay on the dry part is about +5 dB louder, not explained yet.
 
 ## Sources
 
