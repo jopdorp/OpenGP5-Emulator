@@ -2,17 +2,19 @@
 """Run a whole firmware on the computer: both processors' code, the audio link between them, the screen, the controls.
 No pedal needed (docs/platform/simulator.md).
 
-  python3 tools/simulate.py <firmware> [--in guitar.wav | --tone] [--out out.wav] [--script controls.txt]
+  python3 tools/simulate.py <firmware> [--pedal NAME] [--in guitar.wav | --tone] [--out out.wav] [--script controls.txt]
                             [--seconds S] [--shots DIR] [--knob 0..255] [--store FILE] [--files DIR]
 
 <firmware> is a folder under opengp5/firmwares/, or the path of a firmware folder elsewhere (it needs a firmware.json).
   --in WAV        the guitar (16 or 24-bit PCM, first channel); --tone: a plucked test tone instead (default)
-  --out WAV       what the pedal puts out, stereo 24-bit (default build/sim/<firmware>.wav)
+  --out WAV       what the pedal puts out, 24-bit, one channel per output jack (default build/sim/<firmware>.wav)
   --script FILE   what you do, one line each, a time in seconds first (# starts a comment):
                       0.5  foot                  press and let go of the foot switch (foot down / foot up: one edge)
                       1.0  para turn -2          turn PARA two clicks back
                       1.5  para click            push and let go (para hold: held 0.8 s; para down / para up)
                       2.0  knob 128              the volume knob, 0..255
+                      2.2  left turn 2           any control the pedal has, by its name (--pedal NAME --controls):
+                                                 NAME turn N, NAME click | hold | down | up, NAME VALUE
                       2.5  set Rate 800          a parameter, as a computer sets it: by the name shown (Loop_level for
                                                  "Loop level") or params.h's; a choice by name: set Shape Square
                       3.0  preset load 2         presets as on the pedal, from 1 (preset save 2)
@@ -24,8 +26,9 @@ No pedal needed (docs/platform/simulator.md).
   --files DIR     the firmware's files (gp5_file): every file in DIR, by its name
   --check         build with the address and undefined-behaviour checkers: a crash or a bad memory access stops
                   with the line it happened on (slower)
-  --gp50          160 x 128 screen and extra inputs, e.g. "left turn 2", "save click", "fs2 down"
-  --live          open the GP-50 window with JACK audio ports (requires --gp50)
+  --pedal NAME    which pedal: gp5 (default) or gp50 (--gp50 is short for --pedal gp50)
+  --controls      list the pedal's jacks and controls, then stop
+  --live          open the pedal's window with JACK audio ports
   --demo WAV      add a playable demo clip to the live window
 The log (gp5_log on either processor) and the LEDs print as the run goes. The timing is the pedal's: 64-sample
 blocks, fw_tick every 10 ms, the PARA hold at 0.6 s, the audio link's words three blocks on. The arithmetic is the
@@ -38,8 +41,7 @@ from sdk import HOST, PLATFORM, ROOT, SDK
 import manifest
 from run_effect import read_pcm_wav, read_wav, tone
 
-GP50_ENCODERS = ("left", "middle", "right")
-GP50_BUTTONS = ("drum", "exit", "global", "save", "fs2")
+PEDALS = ("gp5", "gp50")
 
 
 def firmware_dir(name):
@@ -58,7 +60,17 @@ def param_names(fw):
     return names, choices, shown
 
 
-def events(script, names, choices, shown, gp50=False):
+def describe(exe):
+    """the backend's pedal_describe(): rate, outputs, controls [(name, kind, min, max)]"""
+    d = {"control": []}
+    for line in subprocess.check_output([str(exe), "--describe"], text=True).splitlines():
+        k, _, v = line.partition(" ")
+        if k == "control": d["control"].append((v.split()[0], v.split()[1], *map(int, v.split()[2:4])))
+        else: d[k] = v
+    return d
+
+
+def events(script, controls, names, choices, shown):
     """the script's lines -> (ms, event) pairs, sorted"""
     out = []
     for n, raw in enumerate(script.splitlines(), 1):
@@ -68,29 +80,15 @@ def events(script, names, choices, shown, gp50=False):
         try: t = round(float(line[0]) * 1000)
         except ValueError: bad("starts with a time in seconds")
         w = [x.lower() for x in line[1:]]
-        if w[:1] == ["foot"]:
-            if len(w) == 1: out += [(t, "foot_down"), (t + 100, "foot_up")]
-            elif w[1] in ("down", "up"): out.append((t, f"foot_{w[1]}"))
-            else: bad("foot, foot down or foot up")
-        elif w[:1] == ["para"] and len(w) >= 2:
-            if w[1] == "click": out += [(t, "para_down"), (t + 100, "para_up")]
-            elif w[1] == "hold": out += [(t, "para_down"), (t + 800, "para_up")]
-            elif w[1] in ("down", "up"): out.append((t, f"para_{w[1]}"))
-            elif w[1] == "turn" and len(w) == 3 and re.match(r"^[+-]?\d+$", w[2]): out.append((t, f"turn {int(w[2])}"))
-            else: bad("para click | hold | down | up | turn N")
-        elif gp50 and w and w[0] in GP50_ENCODERS:
-            if len(w) != 3 or w[1] != "turn" or not re.fullmatch(r"[+-]?\d+", w[2]):
-                bad(f"{w[0]} turn N")
-            encoder = GP50_ENCODERS.index(w[0])
-            out.append((t, f"encoder {encoder} {int(w[2])}"))
-        elif gp50 and w and w[0] in GP50_BUTTONS:
-            button = GP50_BUTTONS.index(w[0])
-            if len(w) == 2 and w[1] == "click":
-                out += [(t, f"button {button} 1"), (t + 100, f"button {button} 0")]
-            elif len(w) == 2 and w[1] in ("down", "up"):
-                out.append((t, f"button {button} {int(w[1] == 'down')}"))
-            else: bad(f"{w[0]} click | down | up")
-        elif w[:1] == ["knob"] and len(w) == 2 and w[1].isdigit(): out.append((t, f"knob {int(w[1])}"))
+        kind = {k: i for i, (name, k, _, _) in enumerate(controls) if w[:1] == [name]}
+        if "button" in kind and w[1:] in ([], ["click"], ["hold"], ["down"], ["up"]):
+            b = kind["button"]
+            if w[1:] in ([], ["click"], ["hold"]): out += [(t, f"control {b} 1"), (t + (800 if w[1:] == ["hold"] else 100), f"control {b} 0")]
+            else: out.append((t, f"control {b} {int(w[1] == 'down')}"))
+        elif "encoder" in kind and len(w) == 3 and w[1] == "turn" and re.fullmatch(r"[+-]?\d+", w[2]):
+            out.append((t, f"control {kind['encoder']} {int(w[2])}"))
+        elif "knob" in kind and len(w) == 2 and re.fullmatch(r"[+-]?\d+", w[1]): out.append((t, f"control {kind['knob']} {int(w[1])}"))
+        elif kind: bad(f"{w[0]} " + " | ".join({"button": "click | hold | down | up", "encoder": "turn N", "knob": "VALUE"}[k] for k in kind))
         elif w[:1] == ["set"] and len(w) == 3:
             k, v = line[2].upper(), line[3]
             k = k if k in names else shown.get(k, k)                         # the code's name or the one shown
@@ -106,14 +104,15 @@ def events(script, names, choices, shown, gp50=False):
             out.append((t, f"preset_{w[1]} {int(w[2]) - 1}"))
         elif w[:1] == ["shot"] and len(w) == 2 and re.match(r"^[A-Za-z0-9_.-]+$", line[2]): out.append((t, f"shot {line[2]}"))
         elif w == ["storage", "changed"]: out.append((t, "storage_changed"))
-        else: bad("not understood")
+        else: bad("not understood (--controls lists this pedal's)")
     return sorted(out, key=lambda e: e[0])
 
 
-def build(fw, m, d, check=False, gp50=False, live=False):
+def build(fw, m, d, check=False, pedal="gp5", live=False):
+    """the DSP library (pedal_create's image) and the program: the gp5 backend (sim.c) with a front end"""
     plat = PLATFORM
-    flags = manifest.flags(m, fw) + (["-DGP50_BOARD=1"] if gp50 else [])
-    sources, libraries = [], []
+    flags = manifest.flags(m, fw) + (["-DGP50_BOARD=1"] if pedal == "gp50" else [])
+    libraries = []
     if live:
         try:
             libraries = shlex.split(subprocess.check_output(
@@ -121,9 +120,9 @@ def build(fw, m, d, check=False, gp50=False, live=False):
         except (FileNotFoundError, subprocess.CalledProcessError):
             sys.exit("live mode needs pkg-config and the JACK, libsamplerate, and SDL2 development libraries")
         flags.append("-DSIM_LIVE")
-        sources = [str(HOST / f"{name}.c") for name in ("live", "live_ui")]
+    sources = [str(HOST / f"{name}.c") for name in (("live", "live_ui") if live else ("run",))]
     lib, exe = d / "sim_dsp.so", d / "sim"
-    cc = ["cc", "-std=gnu11" if live else "-std=gnu99", "-Wall", "-Wno-unused-function", "-Werror=implicit-function-declaration", "-fno-builtin", "-g", *flags,
+    cc = ["cc", "-std=gnu11" if live else "-std=gnu99", "-Wall", "-Wno-unused-function", "-Werror=implicit-function-declaration", "-fno-builtin", "-g", f"-I{HOST}", *flags,
           *(["-fsanitize=address,undefined", "-fno-sanitize=shift-base", "-fno-omit-frame-pointer"] if check else [])]
     subprocess.run([*cc, "-O2", "-fPIC", "-shared", "-fvisibility=hidden", "-DGP5_HOST", f"-I{fw / 'dsp'}", f"-I{fw}",
                     f"-I{plat / 'dsp'}", str(HOST / "sim_dsp.c"), str(plat / "dsp/gp5_math.c"), "-o", str(lib)], check=True)
@@ -144,8 +143,10 @@ def main():
     ap.add_argument("--out"); ap.add_argument("--script"); ap.add_argument("--seconds", type=float)
     ap.add_argument("--shots"); ap.add_argument("--knob", type=int, default=255)
     ap.add_argument("--store"); ap.add_argument("--files")
-    ap.add_argument("--gp50", action="store_true", help="simulate the GP-50 screen size and inputs")
-    ap.add_argument("--live", action="store_true", help="open a GP-50 window and JACK audio ports")
+    ap.add_argument("--pedal", choices=PEDALS, default="gp5")
+    ap.add_argument("--gp50", dest="pedal", action="store_const", const="gp50", help="--pedal gp50")
+    ap.add_argument("--controls", action="store_true", help="list the pedal's jacks and controls")
+    ap.add_argument("--live", action="store_true", help="open the pedal's window and JACK audio ports")
     ap.add_argument("--demo", metavar="WAV", help="enable sample playback in the live window")
     ap.add_argument("--check", action="store_true", help="build with the address and undefined-behaviour checkers")
     a = ap.parse_args()
@@ -156,8 +157,6 @@ def main():
     except manifest.ManifestError as e: sys.exit(str(e))
     if not m: sys.exit(f"{fw}: no firmware.json (the simulator runs OpenGP5 1.0 firmwares)")
     if a.live:
-        if not a.gp50:
-            ap.error("--live requires --gp50")
         if any((a.inp, a.out, a.script, a.seconds, a.shots, a.tone, a.store, a.files, a.knob != 255)):
             ap.error("--live takes input from the window and JACK. Use offline options without --live.")
         with tempfile.TemporaryDirectory(prefix="opengp5-live-") as d:
@@ -173,26 +172,33 @@ def main():
                 raw = d / "demo.raw"
                 raw.write_bytes(samples.tobytes())
                 demo_args = [str(raw), str(rate)]
-            lib, exe = build(fw, m, d, a.check, a.gp50, a.live)
-            return subprocess.call([str(exe), str(lib), m["name"], *demo_args])
-    rate = m["audio"]["sample_rate"]
+            lib, exe = build(fw, m, d, a.check, a.pedal, a.live)
+            return subprocess.call([str(exe), m["name"], *(demo_args or ["-", "0"]), str(lib)])
     names, choices, shown = param_names(fw)
     script = pathlib.Path(a.script).read_text() if a.script else ""
-    ev = [(0, f"knob {max(0, min(255, a.knob))}")] + events(script, names, choices, shown, a.gp50)
-    samples = read_wav(a.inp) if a.inp else tone()
-    seconds = a.seconds or (len(samples) / rate)
-    out = pathlib.Path(a.out or ROOT / "build/sim" / f"{m['id']}.wav")
-    shots = pathlib.Path(a.shots or ROOT / "build/sim" / m["id"])
-    out.parent.mkdir(parents=True, exist_ok=True); shots.mkdir(parents=True, exist_ok=True)
-    for old in shots.glob("*.p[np][gm]"): old.unlink()
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
-        lib, exe = build(fw, m, d, a.check, a.gp50)
+        lib, exe = build(fw, m, d, a.check, a.pedal)
+        desc = describe(exe)
+        if a.controls:
+            print(f"{desc['name']}: in {desc['inputs']}; out {desc['outputs']}")
+            for name, kind, lo, hi in desc["control"]: print(f"  {name:8} {kind}" + (f" {lo}..{hi}" if kind == "knob" else ""))
+            return 0
+        rate, nout = int(desc["rate"]), len(desc["outputs"].split())
+        knob = [(0, f"control {i} {a.knob}") for i, (name, kind, _, _) in enumerate(desc["control"]) if name == "knob"]
+        ev = knob + events(script, desc["control"], names, choices, shown)
+        samples = read_wav(a.inp) if a.inp else tone()
+        seconds = a.seconds or (len(samples) / rate)
+        out = pathlib.Path(a.out or ROOT / "build/sim" / f"{m['id']}.wav")
+        shots = pathlib.Path(a.shots or ROOT / "build/sim" / m["id"])
+        out.parent.mkdir(parents=True, exist_ok=True); shots.mkdir(parents=True, exist_ok=True)
+        for old in shots.glob("*.p[np][gm]"): old.unlink()
         (d / "events.txt").write_text("".join(f"{t} {e}\n" for t, e in ev))
-        (d / "in.raw").write_bytes(samples.tobytes())
+        nin = len(desc["inputs"].split())                                    # the guitar into the first input
+        (d / "in.raw").write_bytes(b"".join(struct.pack("<i", v) + bytes(4 * (nin - 1)) for v in samples) if nin > 1 else samples.tobytes())
         env = dict(os.environ, ASAN_OPTIONS=os.environ.get("ASAN_OPTIONS", "abort_on_error=0"))   # (--check: report, no crash report)
-        r = subprocess.run([str(exe), str(lib), str(d / "events.txt"), str(d / "in.raw"), str(d / "out.raw"), str(shots),
-                            f"{seconds}", str(pathlib.Path(a.store).resolve()) if a.store else "-",
+        r = subprocess.run([str(exe), str(d / "events.txt"), str(d / "in.raw"), str(d / "out.raw"), str(shots), f"{seconds}", str(lib),
+                            str(pathlib.Path(a.store).resolve()) if a.store else "-",
                             str(pathlib.Path(a.files).resolve()) if a.files else "-"], env=env)
         if r.returncode:
             sig = -r.returncode if r.returncode < 0 else r.returncode - 256 if r.returncode > 128 else 0
@@ -200,7 +206,7 @@ def main():
                      if r.returncode < 0 or r.returncode > 128 else f"the simulation failed ({r.returncode})")
         pcm = array.array("i"); pcm.frombytes((d / "out.raw").read_bytes())
     with wave.open(str(out), "wb") as w:
-        w.setnchannels(2); w.setsampwidth(3); w.setframerate(rate)
+        w.setnchannels(nout); w.setsampwidth(3); w.setframerate(rate)
         w.writeframes(b"".join(struct.pack("<i", v)[1:] for v in pcm))
     peak = max((abs(v) for v in pcm), default=0) / 2 ** 31
     try:
