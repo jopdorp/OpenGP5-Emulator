@@ -20,7 +20,7 @@ def upgrade_mode(h):
     """the configuration descriptor of the first stage's upgrade device, restarting the application into it first"""
     device, config = h.enumerate()
     if ids(device) == APP:
-        h.wait(6500)                                            # the application's boot confirmed, its screen up
+        h.wait(h.frame() + 6500)                                # this boot confirmed (5.8 s after it), its screen up
         h.write(next(config[i + 2] for i in range(len(config) - 6) if config[i] in (7, 9) and config[i + 1] == 5
                      and config[i + 3] & 3 == 2 and not config[i + 2] & 0x80),
                 bytes([4, 0xf0, 0x7d, 0x44, 4, 0x46, 0x55, 1, 5, 0xf7, 0, 0]), 64)
