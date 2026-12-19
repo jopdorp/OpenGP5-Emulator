@@ -1,4 +1,4 @@
-/* OpenGP5 simulator: a whole firmware on the computer (tools/simulate.py builds and runs this; docs/platform/simulator.md).
+/* The GP-5 and GP-50 backend (pedal.h; GP50_BOARD: the GP-50): a whole OpenGP5 firmware on the computer.
  *
  * The control half (the firmware's nds32 C files with the platform's parameters, UI kit and text) is this program; the DSP half is a
  * library (sim_dsp.c) loaded beside it. The simulation runs block by block, as the pedal does:
@@ -6,13 +6,9 @@
  *   every block   the control half's main loop (parameters to the DSP, fw_draw), the DSP's fw_process(), the
  *                 output level, and the audio link: the DSP's words go to the control half's on_block(), whose
  *                 words reach the DSP LINK_DELAY blocks later, as on the pedal
- *   events        controls, knob, parameters, presets and screenshots from a script, at their times
  *
- *   sim <dsp library> <events> <in.raw> <out.raw> <shot dir> <seconds> <store file or -> <files dir or ->
- * in.raw: int32 mono; out.raw: int32 left, right. Events, one per line, times in ms (simulate.py writes them):
- *   <ms> foot_down | foot_up | para_down | para_up | turn <n> | knob <0..255> | set <id> <value> |
- *        preset_load <n> | preset_save <n> | shot <name> | storage_changed
- * Prints what happens (LEDs, log lines, the DSP's load) to stderr. */
+ * pedal_create(<dsp library>, [store file or -], [files dir or -]); pedal_command: set <id> <value> |
+ * preset_load <n> | preset_save <n> | storage_changed. Prints what happens (LEDs, log lines) to stderr. */
 #define _DEFAULT_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +20,7 @@
 #include "gp5_firmware.h"
 #include "gp5_fmt.h"
 #include "gp5_font.h"
-#include "live.h"
+#include "pedal.h"
 #ifdef GP5_HAS_PARAMS
 #include "gp5_params.h"
 void gp5_params_init(void);
@@ -129,24 +125,10 @@ static uint32_t screen_pixel(uint16_t pixel)
     return ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
 }
 
-void sim_screen(uint32_t *pixels, uint32_t *color)
+static uint32_t light_rgb(uint32_t c)
 {
-    for (unsigned i = 0; i < GP5_SCREEN_W * GP5_SCREEN_H; i++) pixels[i] = screen_pixel(fb[i]);
-    *color = led;
-}
-
-static void shot(const char *dir, const char *name)
-{
-    char p[1024];
-    FILE *f;
-    snprintf(p, sizeof p, "%s/%s.ppm", dir, name);
-    if (!(f = fopen(p, "wb"))) { fprintf(stderr, "can't write %s\n", p); return; }
-    fprintf(f, "P6 %d %d 255\n", GP5_SCREEN_W, GP5_SCREEN_H);
-    for (unsigned i = 0; i < GP5_SCREEN_W * GP5_SCREEN_H; i++) {
-        uint32_t pixel = screen_pixel(fb[i]);
-        fputc(pixel >> 16, f); fputc((pixel >> 8) & 255, f); fputc(pixel & 255, f);
-    }
-    fclose(f);
+    if (!(c & 0x01000000u)) return c == GP5_LED_BYPASS ? 0x963f44 : 0x73d2c3;
+    return (((c & 255u) * 255u / 32u) << 16) | ((((c >> 8) & 255u) * 255u / 32u) << 8) | (((c >> 16) & 255u) * 255u / 32u);
 }
 
 /* ---- storage: records in memory (and a file between runs), files from a folder ---- */
@@ -256,14 +238,45 @@ static unsigned words, rate, para_down, para_held, force = 1;
 static uint32_t para_t0, next_tick = 10, blocks;
 static int early;
 
-int sim_open(const char *dsp_path)
+static const struct pedal_control controls[] = {
+#ifdef GP50_BOARD
+    { "left", PEDAL_ENCODER }, { "middle", PEDAL_ENCODER }, { "right", PEDAL_ENCODER },
+#endif
+    { "para", PEDAL_ENCODER }, { "foot", PEDAL_BUTTON },
+#ifdef GP50_BOARD
+    { "fs2", PEDAL_BUTTON },
+#endif
+    { "para", PEDAL_BUTTON },
+#ifdef GP50_BOARD
+    { "drum", PEDAL_BUTTON }, { "exit", PEDAL_BUTTON }, { "global", PEDAL_BUTTON }, { "save", PEDAL_BUTTON },
+#endif
+    { "knob", PEDAL_KNOB, 0, 255, 255 },
+};
+static const struct pedal_desc desc = {
+#ifdef GP50_BOARD
+    .name = "OpenGP5 GP-50",
+#else
+    .name = "OpenGP5 GP-5",
+#endif
+    .sample_rate = GP5_SAMPLE_RATE, .block_frames = BLOCK,
+    .n_inputs = 1, .inputs = { "in" }, .n_outputs = 2, .outputs = { "out_l", "out_r" }, .n_lights = 1, .lights = { "LED" },
+    .screen_w = GP5_SCREEN_W, .screen_h = GP5_SCREEN_H,
+    .n_controls = sizeof controls / sizeof controls[0], .controls = controls, .realtime = 1,
+};
+static struct pedal { const char *store; uint32_t shown_led; } pedal = { .shown_led = 0xFFFFFFFFu };
+
+const struct pedal_desc *pedal_describe(void) { return &desc; }
+
+struct pedal *pedal_create(const char *dsp_path, int argc, char **argv)
 {
+    if (argc > 0 && strcmp(argv[0], "-")) store_file(pedal.store = argv[0], 0);
+    if (argc > 1 && strcmp(argv[1], "-")) { files_dir = argv[1]; load_files(); }
     void *lib = dlopen(dsp_path, RTLD_NOW | RTLD_LOCAL);
-    if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 2; }
+    if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 0; }
     *(void **)&dsp_init = dlsym(lib, "sim_dsp_init"); *(void **)&dsp_command = dlsym(lib, "sim_dsp_command");
     *(void **)&dsp_block = dlsym(lib, "sim_dsp_block"); *(void **)&dsp_link = dlsym(lib, "sim_dsp_link");
     *(void **)&dsp_link_words = dlsym(lib, "sim_dsp_link_words"); *(void **)&dsp_link_early = dlsym(lib, "sim_dsp_link_early"); *(void **)&dsp_rate = dlsym(lib, "sim_dsp_sample_rate");
-    if (!dsp_init || !dsp_link_early || !dsp_command || !dsp_block || !dsp_link || !dsp_link_words || !dsp_rate) { fprintf(stderr, "not a sim_dsp library\n"); return 2; }
+    if (!dsp_init || !dsp_link_early || !dsp_command || !dsp_block || !dsp_link || !dsp_link_words || !dsp_rate) { fprintf(stderr, "not a sim_dsp library\n"); return 0; }
     words = dsp_link_words(); rate = dsp_rate(); early = dsp_link_early(0);
     if (words > 512u) words = 512u;
 #ifdef GP5_HAS_PARAMS
@@ -272,18 +285,17 @@ int sim_open(const char *dsp_path)
     dsp_init(&now_ms);
     fw_init();
     fw_dsp_ready();
-    return 0;
+    return &pedal;
 }
 
-unsigned sim_rate(void) { return rate; }
-
-void sim_control(enum sim_control control, int value)
+void pedal_set(struct pedal *p, unsigned control, int value)
 {
-    switch (control) {
-    case SIM_FS1:
-        if (value) fw_foot_down(); else fw_foot_up();
-        break;
-    case SIM_PARA_PRESS:
+    const struct pedal_control *c = &controls[control];
+    (void)p;
+    if (c->kind == PEDAL_KNOB) knob = (unsigned)(value < 0 ? 0 : value > 255 ? 255 : value);
+    else if (!strcmp(c->name, "foot")) { if (value) fw_foot_down(); else fw_foot_up(); }
+    else if (!strcmp(c->name, "para") && c->kind == PEDAL_ENCODER) fw_para_turn(value);
+    else if (!strcmp(c->name, "para")) {
         if (value) {
             para_down = 1;
             para_held = 0;
@@ -294,23 +306,46 @@ void sim_control(enum sim_control control, int value)
             para_down = 0;
             fw_para_up();
         }
-        break;
-    case SIM_PARA: fw_para_turn(value); break;
-    case SIM_VOLUME: knob = (unsigned)(value < 0 ? 0 : value > 255 ? 255 : value); break;
-#ifdef GP50_BOARD
-    case SIM_LEFT: case SIM_MIDDLE: case SIM_RIGHT:
-        fw_gp50_encoder_turn(control - SIM_LEFT, value);
-        break;
-    case SIM_DRUM: case SIM_EXIT: case SIM_GLOBAL: case SIM_SAVE:
-        fw_gp50_button(control - SIM_DRUM, value);
-        break;
-    case SIM_FS2: fw_gp50_button(4, value); break;
-#endif
-    default: break;
     }
+#ifdef GP50_BOARD
+    else if (c->kind == PEDAL_ENCODER) fw_gp50_encoder_turn(control, value);       /* left, middle, right: 0..2 */
+    else {
+        static const char *const buttons[] = { "drum", "exit", "global", "save", "fs2" };
+        for (unsigned b = 0; b < 5u; b++) if (!strcmp(c->name, buttons[b])) fw_gp50_button(b, value);
+    }
+#endif
 }
 
-void sim_block(const int32_t *in, int32_t *out)
+int pedal_command(struct pedal *p, const char *line)
+{
+    char op[32];
+    long a1 = 0, a2 = 0;
+    (void)p;
+    if (sscanf(line, "%31s %ld %ld", op, &a1, &a2) < 1) return -1;
+#ifdef GP5_HAS_PARAMS
+    if (!strcmp(op, "set")) { if (a1 < GP5_NPARAMS) gp5_params_set_outside((unsigned)a1, (int32_t)a2); else fw_param_set((uint32_t)a1, (uint32_t)a2); }
+    else if (!strcmp(op, "preset_load")) gp5_preset_load((unsigned)a1);
+    else if (!strcmp(op, "preset_save")) gp5_preset_save((unsigned)a1);
+#else
+    if (!strcmp(op, "set")) fw_param_set((uint32_t)a1, (uint32_t)a2);
+#endif
+    else if (!strcmp(op, "storage_changed")) fw_storage_changed();
+    else return -1;
+    return 0;
+}
+
+void pedal_screen(struct pedal *p, uint32_t *pixels, uint32_t *lights)
+{
+    (void)p;
+#ifndef SIM_LIVE
+    while (fw_draw(force)) force = 0;                /* a shot shows the screen once every pending pass is drawn */
+    force = 0;
+#endif
+    for (unsigned i = 0; i < GP5_SCREEN_W * GP5_SCREEN_H; i++) pixels[i] = screen_pixel(fb[i]);
+    lights[0] = light_rgb(led);
+}
+
+static void sim_block(const int32_t *in, int32_t *out)
 {
     static int32_t l[BLOCK], r[BLOCK];
     static int32_t ctl_in[512], ctl_out[512], delay[LINK_DELAY + 1][512], zero[512];
@@ -357,72 +392,36 @@ void sim_block(const int32_t *in, int32_t *out)
     now_ms = (uint32_t)((uint64_t)blocks * BLOCK * 1000u / rate);
 }
 
-#ifndef SIM_LIVE
-int main(int argc, char **argv)
-{
-    FILE *ev, *fin, *fout;
-    int32_t in[BLOCK], out[2 * BLOCK];
-    char line[256], name[200];
-    long next_ms = -1; char next_op[32] = ""; long a1 = 0, a2 = 0;
-    uint32_t shown_led = 0xFFFFFFFFu;
-    if (argc != 9) { fprintf(stderr, "usage: sim <dsp library> <events> <in.raw> <out.raw> <shot dir> <seconds> <store|-> <files|->\n"); return 2; }
-    ev = fopen(argv[2], "r"); fin = fopen(argv[3], "rb"); fout = fopen(argv[4], "wb");
-    if (!ev || !fin || !fout) { fprintf(stderr, "can't open the events, in or out file\n"); return 2; }
-    if (strcmp(argv[7], "-")) store_file(argv[7], 0);
-    if (strcmp(argv[8], "-")) { files_dir = argv[8]; load_files(); }
-    if (sim_open(argv[1])) return 2;
-    uint32_t total = (uint32_t)(atof(argv[6]) * rate / BLOCK + 0.5);
 
-    while (blocks < total) {
-        /* events due */
-        for (;;) {
-            if (next_ms < 0) {
-                if (!fgets(line, sizeof line, ev)) { next_ms = 0x7FFFFFFF; break; }
-                name[0] = 0; a1 = a2 = 0;
-                if (sscanf(line, "%ld %31s", &next_ms, next_op) != 2) { next_ms = -1; continue; }
-                if (!strcmp(next_op, "shot")) sscanf(line, "%*ld %*s %199s", name);
-                else sscanf(line, "%*ld %*s %ld %ld", &a1, &a2);
-            }
-            if (next_ms > (long)now_ms) break;
-            if (!strcmp(next_op, "foot_down")) sim_control(SIM_FS1, 1);
-            else if (!strcmp(next_op, "foot_up")) sim_control(SIM_FS1, 0);
-            else if (!strcmp(next_op, "para_down")) sim_control(SIM_PARA_PRESS, 1);
-            else if (!strcmp(next_op, "para_up")) sim_control(SIM_PARA_PRESS, 0);
-            else if (!strcmp(next_op, "turn")) sim_control(SIM_PARA, (int)a1);
-#ifdef GP50_BOARD
-            else if (!strcmp(next_op, "encoder")) sim_control(SIM_LEFT + a1, (int)a2);
-            else if (!strcmp(next_op, "button")) sim_control(a1 == 4 ? SIM_FS2 : SIM_DRUM + a1, (int)a2);
-#endif
-            else if (!strcmp(next_op, "knob")) sim_control(SIM_VOLUME, (int)a1);
-#ifdef GP5_HAS_PARAMS
-            else if (!strcmp(next_op, "set")) { if (a1 < GP5_NPARAMS) gp5_params_set_outside((unsigned)a1, (int32_t)a2); else fw_param_set((uint32_t)a1, (uint32_t)a2); }
-            else if (!strcmp(next_op, "preset_load")) gp5_preset_load((unsigned)a1);
-            else if (!strcmp(next_op, "preset_save")) gp5_preset_save((unsigned)a1);
-#else
-            else if (!strcmp(next_op, "set")) fw_param_set((uint32_t)a1, (uint32_t)a2);
-#endif
-            else if (!strcmp(next_op, "storage_changed")) fw_storage_changed();
-            else if (!strcmp(next_op, "shot")) { while (fw_draw(force)) force = 0; force = 0; shot(argv[5], name); }
-            else fprintf(stderr, "unknown event '%s'\n", next_op);
-            next_ms = -1;
-        }
-        size_t got = fread(in, sizeof in[0], BLOCK, fin);
-        if (got < BLOCK) memset(in + got, 0, (BLOCK - got) * sizeof in[0]);
+int pedal_run(struct pedal *p, const int32_t *in, int32_t *out, unsigned frames)
+{
+    for (unsigned at = 0; at < frames; at += BLOCK) {
         uint32_t ms = now_ms;
-        sim_block(in, out);
-        if (led != shown_led) {
+        sim_block(in + at, out + 2 * at);
+#ifndef SIM_LIVE
+        if (led != p->shown_led) {
             char b[32];
             fprintf(stderr, "[%5u.%03u] LEDs: %s\n", ms / 1000u, ms % 1000u, led_text(led, b));
-            shown_led = led;
+            p->shown_led = led;
         }
-        fwrite(out, sizeof out[0], 2 * BLOCK, fout);
+#else
+        (void)ms;
+#endif
     }
-    while (fw_draw(force)) force = 0;
-    shot(argv[5], "end");
-    fprintf(stderr, "screen: at most %lu bytes sent in one fw_draw call while running (one main-loop pass; the whole screen is %u;"
-                    " the first full draw: %lu)\n", blit_most, 2u * GP5_SCREEN_W * GP5_SCREEN_H, blit_first);
-    if (strcmp(argv[7], "-")) store_file(argv[7], 1);
-    fclose(fout);
     return 0;
 }
+
+void pedal_counters(struct pedal *p, struct pedal_counters *c)
+{
+    (void)p;
+    *c = (struct pedal_counters){ .blocks = blocks };
+}
+
+void pedal_destroy(struct pedal *p)
+{
+#ifndef SIM_LIVE
+    fprintf(stderr, "screen: at most %lu bytes sent in one fw_draw call while running (one main-loop pass; the whole screen is %u;"
+                    " the first full draw: %lu)\n", blit_most, 2u * GP5_SCREEN_W * GP5_SCREEN_H, blit_first);
 #endif
+    if (p->store) store_file(p->store, 1);
+}

@@ -17,10 +17,11 @@ From the OpenGP5-Emulator folder, run:
 python3 tools/simulate.py tremolo --script controls.txt --in guitar.wav --out out.wav
 ```
 
-Without `--in` it plays a plucked test tone for 4 s. Screens go to `build/sim/<id>/` (`end.png` is the screen at the
+`--pedal gp5` (the default) or `--pedal gp50` (`--gp50` for short) picks the pedal; `--controls` lists its jacks
+and controls. Without `--in` it plays a plucked test tone for 4 s. Screens go to `build/sim/<id>/` (`end.png` is the screen at the
 end) and the sound to `build/sim/<id>.wav`.
 
-## Live GP-50 window
+## Live window
 
 On Linux, install the SDL2 (2.0.18 or later), JACK and libsamplerate development
 libraries and `pkg-config`. Run the simulator under PipeWire's JACK client
@@ -30,12 +31,17 @@ wrapper, or omit `pw-jack` when running a JACK server directly.
 pw-jack python3 tools/simulate.py tremolo --gp50 --live
 ```
 
-Scroll or drag on the encoders, or click their `−` and `+` sides. The buttons
-send press and release events to the simulated firmware. In Helvum, qpwgraph,
-or a JACK patchbay, connect your source to `OpenGP5 GP-50:in` and connect
-`out_l` and `out_r` to your monitor or recorder. The app leaves the ports
+The window shows the pedal's screen, its controls and lights. Scroll or drag on
+the encoders and knobs, or click their `−` and `+` sides; keys Q/W, E/R, ... turn
+them, 1, 2, ... press the buttons. The JACK client is named after the pedal
+(`OpenGP5 GP-5`, `OpenGP5 GP-50`, ...) with one port per jack of the pedal, named
+as the bottom line of the window shows: in Helvum, qpwgraph, or a JACK patchbay,
+connect your source to `<client>:in` and the outputs (`out_l` and `out_r` on the
+GP-5 and GP-50) to your monitor or recorder. The app leaves the ports
 unconnected at startup. It processes audio at the firmware's sample rate and
-resamples when the audio graph uses a different rate.
+resamples when the audio graph uses a different rate. The pedal runs on its own
+thread, one JACK period behind the graph: when it can't keep up you hear silence
+and the window counts an underrun.
 
 Add `--demo guitar.wav` with a 16-bit or 24-bit PCM WAV. Click **Play Sample**
 or press **Space** to send the first channel through the firmware. Press again
@@ -67,6 +73,7 @@ One line per action, the time in seconds first:
 | `para click`, `para hold` | push PARA and let go after 0.1 s / 0.8 s (`para down` / `para up`: one edge) |
 | `para turn N` | turn PARA N clicks (negative: back) |
 | `knob N` | the volume knob, 0..255 |
+| `NAME turn N`, `NAME click`, `NAME N` | any other control of the pedal (`--controls`): `left turn 2`, `fs2 click`, `save down` |
 | `set NAME VALUE` | a parameter, as Launchpad sets it: by the name shown (`Loop_level` for "Loop level") or the code's (`LOOPLV`); a choice by its name |
 | `preset load N`, `preset save N` | presets, numbered from 1 as on the pedal |
 | `shot NAME` | the screen now, as `NAME.png` |
@@ -82,7 +89,7 @@ OpenGP5 examples send up to about 8 KB of the 25.6 KB screen in a pass. The tool
 | Option | Meaning |
 |---|---|
 | `--seconds S` | how long (default: the input's length) |
-| `--knob N` | where the volume knob starts (default 255) |
+| `--control ACTION` | a script action at the start, e.g. `--control "knob 128"` (controls start where the pedal starts them: the volume knob at 255) |
 | `--store FILE` | keep saved settings and presets in `FILE` between runs, as the pedal keeps them across power-off |
 | `--files DIR` | the firmware's files (`gp5_file`): every file in `DIR`, by its name |
 | `--check` | build with the address and undefined-behaviour checkers: a crash or a bad memory access stops with the file and line it happened on |
@@ -109,6 +116,25 @@ the build and test process that runs on each push. Check speed and control feel 
 
 ## How it works
 
-`platform/host/sim_dsp.c` builds the DSP half as a library, and `platform/host/sim.c` is the control half's main
-program with the platform's calls. They are kept apart because each half has its own `fw_init`, `sinf` and so on.
+Each pedal is a backend behind `platform/host/pedal.h`; the front ends are shared: `platform/host/run.c` (offline:
+script, WAV in and out, screens) and `platform/host/live.c` with `live_ui.c` (JACK and the window). `simulate.py`
+builds one backend with one front end. The GP-5 and GP-50 backend is `platform/host/sim.c` (GP-50 with
+`GP50_BOARD`), the control half with the platform's calls; `platform/host/sim_dsp.c` builds the DSP half as a
+library beside it, kept apart because each half has its own `fw_init`, `sinf` and so on.
 `tools/test_simulate.py` checks the simulator itself.
+
+## Adding a pedal
+
+A backend implements the functions in `pedal.h`: `pedal_describe` (name, sample rate, block, one name per input
+and output jack channel, lights, screen size, controls with kind and range), `pedal_create` from a
+firmware image, `pedal_run` (blocks of audio in and out), `pedal_screen` (pixels and lights as RGB),
+`pedal_set` (a control), `pedal_command` (firmware-level script lines, or -1), `pedal_counters` (cycles and late
+blocks) and `pedal_destroy`. The firmware's own code runs: the backend's codec, I2S/DMA, display and control
+models take and give the samples, pixels and control changes. It can run in process (a CPU emulator library) or
+drive an emulator process such as QEMU through a shim. Put it in `platform/host/<pedal>/` and add an entry to
+`PEDALS` in `simulate.py`, as `OpenGP5` is for gp5 and gp50: `build(firmware, dir, check, live)` compiles the
+backend with `front_end(live)` and returns the program, `pedal_create`'s image (for an emulated pedal, the firmware
+image file as given), an id for output names and a title; `args(a)` gives the backend's own arguments;
+`script(words, line, bad)` turns the firmware's own script actions into `pedal_command` lines (or returns None).
+The sample rate, jacks and controls come from the program's `--describe`. Then `--pedal <name>`, `--live`,
+scripts and screens work without changes to the front ends.
