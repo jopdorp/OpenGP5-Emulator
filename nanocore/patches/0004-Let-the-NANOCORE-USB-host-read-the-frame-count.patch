@@ -1,0 +1,55 @@
+From 9aca1a901733f3948261cbe01a246f91825438aa Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 12:34:27 +0100
+Subject: [PATCH 4/4] Let the NANOCORE USB host read the frame count
+
+---
+ hw/riscv/nanocore.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/hw/riscv/nanocore.c b/hw/riscv/nanocore.c
+index 4b1e3b8..5439368 100644
+--- a/hw/riscv/nanocore.c
++++ b/hw/riscv/nanocore.c
+@@ -860,10 +860,11 @@ static bool uart_read(NanoState *s, hwaddr blk, hwaddr off, uint32_t *v)
+ }
+ 
+ /* ---- USB device controller (cherryusb usb_dc_aic.c in DMA mode): DWC2-derived, registers compacted. Its host
+- * face is a socket, one packet per request: {op, endpoint, length LE16, data} in, {status, length LE16, data} out.
++ * face is a socket, one packet per request: {op, endpoint, length LE16, data} in, {status, length LE16, data} out;
++ * op USB_FRAME answers the host's frame count (guest milliseconds), so a script can wait in guest time.
+  * Transfers complete at packet level; an endpoint the firmware has not armed answers NAK. ---- */
+ 
+-enum { USB_RESET, USB_SETUP, USB_OUT, USB_IN };
++enum { USB_RESET, USB_SETUP, USB_OUT, USB_IN, USB_FRAME };
+ enum { USB_ACK, USB_NAK, USB_STALL };
+ #define USB_EPS 5
+ #define DEPCTL_EPENA    (1u << 31)
+@@ -915,6 +916,11 @@ static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned
+     bool in = op == USB_IN;
+     uint32_t *cfg, *size, *dma, *intr, mps, len, pkts;
+ 
++    if (op == USB_FRAME) {
++        stl_le_p(buf, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
++        *n = 4;
++        return USB_ACK;
++    }
+     if (op == USB_RESET) {
+         if ((*reg(s, USB_DEV + 0x204) & 2) || !(*reg(s, USB_DEV + 0x04) & (1 << 9))) {
+             return USB_NAK;                                     /* soft-disconnected: the pull-up is off */
+@@ -978,10 +984,10 @@ static bool usb_request(NanoState *s)
+         return false;
+     }
+     status = usb_packet(s, head[0], head[1], buf + 3, &n);
+-    TRACE(s, "usb %s ep%u %u bytes: %s\n", (const char *[]){ "reset", "setup", "out", "in" }[head[0] & 3], head[1], n,
++    TRACE(s, "usb %s ep%u %u bytes: %s\n", (const char *[]){ "reset", "setup", "out", "in", "frame" }[MIN(head[0], 4)], head[1], n,
+           (const char *[]){ "ACK", "NAK", "STALL" }[status]);
+     buf[0] = status;
+-    n = head[0] == USB_IN && status == USB_ACK ? n : 0;
++    n = (head[0] == USB_IN || head[0] == USB_FRAME) && status == USB_ACK ? n : 0;
+     stw_le_p(buf + 1, n);
+     if (send(s->usb_host, buf, 3 + n, 0) != 3 + n) {
+         error_report("nanocore: the USB host went away");
+-- 
+2.53.0
+

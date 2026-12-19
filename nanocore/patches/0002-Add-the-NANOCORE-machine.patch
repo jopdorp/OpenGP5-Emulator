@@ -1,7 +1,7 @@
 From c9a7691d32a5aed39df473ea6b537afa9476e181 Mon Sep 17 00:00:00 2001
 From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
 Date: Sat, 19 Dec 2026 10:01:04 +0100
-Subject: [PATCH 2/3] Add the NANOCORE machine
+Subject: [PATCH 2/4] Add the NANOCORE machine
 
 ---
  hw/riscv/Kconfig     |    7 +

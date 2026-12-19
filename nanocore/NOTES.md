@@ -41,6 +41,11 @@ controller to put on that bus, and a socket lets tools/usbhost.py, a pedal-agnos
 stay reproducible. Stock 1.2 enumerates as 33c3:1301 "Ember" "Nanocore": UAC1 with 2-channel 16-bit 48 kHz
 playback (iso 0x02, async, feedback 0x82) and recording (iso 0x81), and USB MIDI on bulk 0x03/0x83.
 
+USB MIDI reaches the application: CC80 opens and closes the tuner, CC26 0 turns the DEL block off. Program change
+and CC82 change nothing on a fresh store (it holds only preset 01). The SysEx F0 7D 44 46 55 01 F7 makes the
+application read the SPL partition (0x000000-0x025fff), write 0x50 to the RTC register 0x19030100 and reset itself
+through the watchdog 14 ms later: the update entry is a reboot with a reason, not a jump.
+
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 
 1. 3 ms: ADC calibration (ADCIM CALCSR busy must clear; no timeout, the watchdog is not armed yet), then the SID/eFuse

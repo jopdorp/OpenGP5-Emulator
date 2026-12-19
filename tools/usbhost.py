@@ -2,11 +2,11 @@
 """A scriptable USB host for an emulated pedal's device controller (python3 tools/usbhost.py SOCKET [enumerate]).
 
 The machine's controller model listens on SOCKET and takes one packet per request: {op, endpoint, length LE16, data}
-with op 0 bus reset, 1 SETUP, 2 OUT, 3 IN; it answers {status, length LE16, data} with status 0 ACK, 1 NAK, 2 STALL.
+with op 0 bus reset, 1 SETUP, 2 OUT, 3 IN, 4 the frame count; it answers {status, length LE16, data} with status 0 ACK, 1 NAK, 2 STALL.
 Packet level, no bus timing: a NAK means the firmware has not armed the endpoint yet, so the host asks again."""
 import socket, struct, sys, time
 
-RESET, SETUP, OUT, IN = range(4)
+RESET, SETUP, OUT, IN, FRAME = range(5)
 ACK, NAK, STALL = range(3)
 
 
@@ -44,6 +44,14 @@ class UsbHost:
             if status == STALL: raise Stall(f"endpoint {ep} stalled")
             if time.time() > end: raise TimeoutError(f"endpoint {ep} NAKs for {self.timeout} s (op {op})")
             time.sleep(0.002)
+
+    def frame(self):
+        """the bus's frame count: milliseconds of the pedal's own time"""
+        return struct.unpack("<I", self.packet(FRAME))[0]
+
+    def wait(self, ms):
+        """until the pedal's clock reaches ms"""
+        while self.frame() < ms: time.sleep(0.05)
 
     def reset(self):
         self.packet(RESET)

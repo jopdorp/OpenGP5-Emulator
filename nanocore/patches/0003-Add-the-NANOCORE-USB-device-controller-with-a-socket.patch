@@ -1,7 +1,7 @@
 From 474b14b8c941179b82b2075cf8b1fecfe32530b2 Mon Sep 17 00:00:00 2001
 From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
 Date: Sat, 19 Dec 2026 12:26:23 +0100
-Subject: [PATCH 3/3] Add the NANOCORE USB device controller with a socket host
+Subject: [PATCH 3/4] Add the NANOCORE USB device controller with a socket host
  face
 
 ---
