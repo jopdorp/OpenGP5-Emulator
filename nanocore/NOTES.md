@@ -31,6 +31,16 @@ SID/efuse, USB device reset handshakes (no host), UART5 BLE module answering the
 Synthesised, not from the pedal: the NOR JEDEC id (W25Q16, size from the firmware's partition table ending at
 2 MiB), the BLE module's name string, battery 3400 raw, the 2 s power-key hold at power-on.
 
+## USB
+
+The device controller (0x10200000, IRQ 34, DWC2-derived and compacted, driven by cherryusb's usb_dc_aic.c in DMA
+mode) is modelled at packet level, split from its host face as QEMU's aspeed-udc is. The host face is a socket
+(`-machine usb-socket=PATH`, NANOCORE_USB with simulate.py) instead of a QEMU USB bus: there is no guest host
+controller to put on that bus, and a socket lets tools/usbhost.py, a pedal-agnostic Python host, script the transfers
+(like Zephyr's virtual host on its virtual bus). Requests are taken once a guest millisecond (one USB frame), so runs
+stay reproducible. Stock 1.2 enumerates as 33c3:1301 "Ember" "Nanocore": UAC1 with 2-channel 16-bit 48 kHz
+playback (iso 0x02, async, feedback 0x82) and recording (iso 0x81), and USB MIDI on bulk 0x03/0x83.
+
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 
 1. 3 ms: ADC calibration (ADCIM CALCSR busy must clear; no timeout, the watchdog is not armed yet), then the SID/eFuse

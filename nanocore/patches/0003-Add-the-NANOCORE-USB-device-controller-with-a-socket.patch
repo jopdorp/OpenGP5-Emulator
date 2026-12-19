@@ -1,0 +1,265 @@
+From 474b14b8c941179b82b2075cf8b1fecfe32530b2 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 12:26:23 +0100
+Subject: [PATCH 3/3] Add the NANOCORE USB device controller with a socket host
+ face
+
+---
+ hw/riscv/nanocore.c | 178 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 173 insertions(+), 5 deletions(-)
+
+diff --git a/hw/riscv/nanocore.c b/hw/riscv/nanocore.c
+index 419b19b..4b1e3b8 100644
+--- a/hw/riscv/nanocore.c
++++ b/hw/riscv/nanocore.c
+@@ -23,6 +23,8 @@
+ #include "qemu/timer.h"
+ #include "qemu/bswap.h"
+ #include "pedal-link.h"
++#include "qemu/sockets.h"
++#include <sys/ioctl.h>
+ #include <math.h>
+ 
+ #define TYPE_NANOCORE_MACHINE MACHINE_TYPE_NAME("nanocore")
+@@ -60,7 +62,7 @@
+ #define STEP    8       /* the stock TX ring is two 8-frame tasks refilled per interrupt, so the I2S moves 8 frames a step */
+ #define N_OUT   3
+ 
+-enum { IRQ_DMA = 32, IRQ_DE = 59, IRQ_GPIO = 68, IRQ_UART5 = 81, IRQ_GPAI = 92 };
++enum { IRQ_DMA = 32, IRQ_USB = 34, IRQ_DE = 59, IRQ_GPIO = 68, IRQ_UART5 = 81, IRQ_GPAI = 92 };
+ enum { PORT_DRAM = 0, PORT_SPI0 = 10, PORT_I2S0 = 12, PORT_UART5 = 21 };
+ enum { GPIO_B = 1, GPIO_E = 4 };
+ /* pedal_link control ids, the order of platform/host/nanocore/nanocore.c */
+@@ -112,6 +114,9 @@ typedef struct NanoState {
+     unsigned ble_n;
+     bool ble_timeout;                   /* IIR reports a character timeout once */
+     char *absent;                       /* parts that do not answer, for the hang study: see absent() */
++    char *usb_path;                     /* the USB host face: a socket tools/usbhost.py connects to */
++    int usb_fd, usb_host;
++    QEMUTimer *usb_timer;
+     QEMUTimer *wdt;
+     bool wdt_key;                       /* the first half of the clear sequence came */
+     hwaddr poll_addr;                   /* trace: the register the firmware keeps reading */
+@@ -854,6 +859,149 @@ static bool uart_read(NanoState *s, hwaddr blk, hwaddr off, uint32_t *v)
+     return false;
+ }
+ 
++/* ---- USB device controller (cherryusb usb_dc_aic.c in DMA mode): DWC2-derived, registers compacted. Its host
++ * face is a socket, one packet per request: {op, endpoint, length LE16, data} in, {status, length LE16, data} out.
++ * Transfers complete at packet level; an endpoint the firmware has not armed answers NAK. ---- */
++
++enum { USB_RESET, USB_SETUP, USB_OUT, USB_IN };
++enum { USB_ACK, USB_NAK, USB_STALL };
++#define USB_EPS 5
++#define DEPCTL_EPENA    (1u << 31)
++#define DEPCTL_STALL    (1u << 21)
++
++static uint32_t *usb_ep(NanoState *s, unsigned base, unsigned ep)
++{
++    return reg(s, USB_DEV + base + 4 * ep);
++}
++
++/* DAINT and the IN/OUT summary bits of GINTSTS follow the endpoint interrupt registers */
++static void usb_irq(NanoState *s)
++{
++    uint32_t daint = 0, *sts = reg(s, USB_DEV + 0x10);
++
++    for (unsigned ep = 0; ep < USB_EPS; ep++) {
++        daint |= (*usb_ep(s, 0x260, ep) & *reg(s, USB_DEV + 0x20c) ? 1u : 0) << ep;
++        daint |= (*usb_ep(s, 0x280, ep) & *reg(s, USB_DEV + 0x210) ? 1u : 0) << (16 + ep);
++    }
++    *reg(s, USB_DEV + 0x214) = daint;
++    daint &= *reg(s, USB_DEV + 0x218);
++    *sts = (*sts & ~(3u << 18)) | (daint & 0xffff ? 1u << 18 : 0) | (daint >> 16 ? 1u << 19 : 0);
++    qemu_set_irq(s->irq[IRQ_USB], (*reg(s, USB_DEV + 0x04) & (1 << 9)) && (*sts & *reg(s, USB_DEV + 0x14)));
++}
++
++static void usb_write(NanoState *s, hwaddr off, uint32_t v)
++{
++    uint32_t *r = reg(s, USB_DEV + off);
++
++    if (off == 0x10 || (off >= 0x260 && off < 0x2a0)) {         /* interrupt flags: write 1 to clear */
++        *r &= ~v;
++    } else if (off >= 0x220 && off < 0x260) {                   /* EPCTL: CNAK, SNAK, SETD0/1PID only act */
++        *r = v & ~(0xfu << 26);
++        if (v & (1u << 30)) {                                   /* EPDIS */
++            *r &= ~(DEPCTL_EPENA | 1u << 30);
++            *usb_ep(s, off < 0x240 ? 0x260 : 0x280, (off & 0x1f) / 4) |= 2;
++        }
++    } else if (off == 0x04 && !absent(s, "usb")) {              /* core soft reset and FIFO flushes end at once */
++        *r = v & ~0x37u;
++    } else {
++        *r = v;
++    }
++    usb_irq(s);
++}
++
++/* One packet from the host. Returns the status; IN data goes to buf, its length to *n. */
++static int usb_packet(NanoState *s, int op, unsigned ep, uint8_t *buf, unsigned *n)
++{
++    bool in = op == USB_IN;
++    uint32_t *cfg, *size, *dma, *intr, mps, len, pkts;
++
++    if (op == USB_RESET) {
++        if ((*reg(s, USB_DEV + 0x204) & 2) || !(*reg(s, USB_DEV + 0x04) & (1 << 9))) {
++            return USB_NAK;                                     /* soft-disconnected: the pull-up is off */
++        }
++        *reg(s, USB_DEV + 0x10) |= 1 << 12 | 1 << 13;           /* USB reset, enumeration done at high speed */
++        usb_irq(s);
++        return USB_ACK;
++    }
++    if (ep >= USB_EPS) {
++        return USB_STALL;
++    }
++    cfg = usb_ep(s, in ? 0x220 : 0x240, ep);
++    size = usb_ep(s, in ? 0x2a0 : 0x2c0, ep);
++    dma = usb_ep(s, in ? 0x300 : 0x320, ep);
++    intr = usb_ep(s, in ? 0x260 : 0x280, ep);
++    if (op == USB_SETUP) {
++        *cfg &= ~DEPCTL_STALL;
++        *usb_ep(s, 0x220, 0) &= ~DEPCTL_STALL;
++    }
++    if (*cfg & DEPCTL_STALL) {
++        return USB_STALL;
++    }
++    if (!(*cfg & DEPCTL_EPENA)) {
++        return USB_NAK;
++    }
++    mps = ep ? *cfg & 0x7ff : 64 >> (*cfg & 3);
++    len = MIN(*size & 0x7ffff, in ? mps : *n);
++    if (in) {
++        cpu_physical_memory_read(*dma, buf, len);
++        *n = len;
++    } else {
++        cpu_physical_memory_write(*dma, buf, len);
++    }
++    *dma += len;
++    pkts = MAX(*size >> 19 & 0x3ff, 1) - 1;
++    *size = (*size & ~0x1fffffffu) | pkts << 19 | ((*size & 0x7ffff) - len);
++    if (op == USB_SETUP) {
++        *intr |= 1 << 3;                                        /* SETUP phase done */
++        *cfg &= ~DEPCTL_EPENA;
++    } else if (!pkts || !(*size & 0x7ffff) || len < mps) {
++        *intr |= 1;                                             /* transfer done */
++        *cfg &= ~DEPCTL_EPENA;
++    }
++    usb_irq(s);
++    return USB_ACK;
++}
++
++/* Requests are taken once a USB frame (1 ms of guest time), so the firmware sees the host at a fixed rate */
++static bool usb_request(NanoState *s)
++{
++    uint8_t head[4], buf[1027];
++    unsigned n;
++    int status, ready;
++
++    if (recv(s->usb_host, head, 4, MSG_PEEK | MSG_DONTWAIT) != 4 || ioctl(s->usb_host, FIONREAD, &ready) ||
++        ready < 4 + lduw_le_p(head + 2)) {
++        return false;
++    }
++    n = MIN(lduw_le_p(head + 2), 1024);
++    if (recv(s->usb_host, head, 4, 0) != 4 || (n && recv(s->usb_host, buf + 3, n, 0) != n)) {   /* recv of 0 waits */
++        return false;
++    }
++    status = usb_packet(s, head[0], head[1], buf + 3, &n);
++    TRACE(s, "usb %s ep%u %u bytes: %s\n", (const char *[]){ "reset", "setup", "out", "in" }[head[0] & 3], head[1], n,
++          (const char *[]){ "ACK", "NAK", "STALL" }[status]);
++    buf[0] = status;
++    n = head[0] == USB_IN && status == USB_ACK ? n : 0;
++    stw_le_p(buf + 1, n);
++    if (send(s->usb_host, buf, 3 + n, 0) != 3 + n) {
++        error_report("nanocore: the USB host went away");
++    }
++    return true;
++}
++
++static void usb_frame(void *opaque)
++{
++    NanoState *s = opaque;
++
++    if (s->usb_host < 0) {
++        s->usb_host = accept(s->usb_fd, NULL, NULL);
++    }
++    if (s->usb_host >= 0) {
++        usb_request(s);
++    }
++    timer_mod(s->usb_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++}
++
+ /* ---- the IO space ---- */
+ 
+ /* WDT (hal_wdt.c): a 32 kHz count, cleared by OP a1c55555 then a1caaaaa; reaching RST_THD0 resets the chip */
+@@ -1068,8 +1216,8 @@ static bool dev_read(NanoState *s, hwaddr addr, uint32_t *v)
+     if (blk == GPAI) {
+         return gpai_read(s, off, v);
+     }
+-    if (addr == USB_DEV) {
+-        *v = *reg(s, addr) | !absent(s, "usb") << 2;    /* AHB idle; no cable, so nothing else ever happens */
++    if (blk == USB_DEV) {
++        *v = *reg(s, addr) | (addr == USB_DEV && !absent(s, "usb")) << 2;     /* AHB idle */
+         return true;
+     }
+     if (addr == LCD + 0x22c) {
+@@ -1116,8 +1264,8 @@ static bool dev_write(NanoState *s, hwaddr addr, uint32_t v)
+         *reg(s, addr) &= ~v;
+     } else if (addr == SID && !absent(s, "sid")) {      /* eFuse read: done at once, the fuses blank */
+         *reg(s, addr) = v & ~0x10u;
+-    } else if (addr == USB_DEV + 0x04 && !absent(s, "usb")) {   /* core soft reset and FIFO flushes end at once */
+-        *reg(s, addr) = v & ~0x37u;
++    } else if (blk == USB_DEV) {
++        usb_write(s, off, v);
+     } else if (addr == ADCIM + 0x04 && !absent(s, "adcim")) {   /* CALCSR: calibration ends at once, offset ideal */
+         *reg(s, addr) = (v & 0xf000fffe) | 0x832 << 16;
+     } else if (addr == WDT || addr == WDT + 0x48) {
+@@ -1168,6 +1316,7 @@ static uint32_t w1c_bits(hwaddr addr)
+     hwaddr off = addr & 0xfff;
+ 
+     if (addr == DMA + 0x10 || addr == QSPI0 + 0x14 || addr == SPIENC + 0x08 || addr == DE + 0x1d8 ||
++        addr == USB_DEV + 0x10 || (addr >= USB_DEV + 0x260 && addr < USB_DEV + 0x2a0) ||
+         ((addr & ~0xfffull) == GPIO && (off & 0xff) == 0x0c)) {
+         return ~0u;
+     }
+@@ -1282,6 +1431,14 @@ static void nanocore_init(MachineState *m)
+             nor_persist(&s->nor, 0, FLASH_SIZE);    /* a new or short file: the rest is erased, 0xff */
+         }
+     }
++    if (s->usb_path) {
++        unlink(s->usb_path);
++        s->usb_fd = unix_listen(s->usb_path, &error_fatal);
++        s->usb_host = -1;
++        qemu_socket_set_nonblock(s->usb_fd);
++        s->usb_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_frame, s);
++        timer_mod(s->usb_timer, 0);
++    }
+     qemu_register_reset(nanocore_reset, s);
+ }
+ 
+@@ -1305,6 +1462,16 @@ static void set_absent(Object *obj, const char *v, Error **errp)
+     ((NanoState *)obj)->absent = g_strdup(v);
+ }
+ 
++static char *get_usb(Object *obj, Error **errp)
++{
++    return g_strdup(((NanoState *)obj)->usb_path);
++}
++
++static void set_usb(Object *obj, const char *v, Error **errp)
++{
++    ((NanoState *)obj)->usb_path = g_strdup(v);
++}
++
+ static bool get_trace(Object *obj, Error **errp)
+ {
+     return ((NanoState *)obj)->trace;
+@@ -1335,6 +1502,7 @@ static void nanocore_class_init(ObjectClass *oc, void *data)
+     object_class_property_add_str(oc, "link", get_link, set_link);
+     object_class_property_add_bool(oc, "trace", get_trace, set_trace);
+     object_class_property_add_str(oc, "absent", get_absent, set_absent);
++    object_class_property_add_str(oc, "usb-socket", get_usb, set_usb);
+ }
+ 
+ static const TypeInfo nanocore_type = {
+-- 
+2.53.0
+
