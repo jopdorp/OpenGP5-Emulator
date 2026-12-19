@@ -103,9 +103,17 @@ Boot counter, who does what: our first stage adds one at every start (cold or wa
 application clears it once the boot is confirmed (5777 ms) and on a deliberate power-off; it never adds. A start that
 finds three unconfirmed starts runs the upgrade instead and resets the count. Run: three power-ons cut at 40 s
 real (about 1 s guest) left the count at 1, 2, 3; the fourth printed "nanocore: three unconfirmed starts, USB upgrade"
-and enumerated as 33c3:6677. So three interrupted starts end in update mode at the next power-on. The counting is
+and went into the upgrade loop. So three interrupted starts end in update mode at the next power-on. The counting is
 ours, inferred from the application's side of it (magic, check byte, two-bit count); the pedal's first stage may
 count differently.
+
+Host client: tools/aicupg.py speaks the SDK's upgrade protocol (generic: any first stage built from this SDK), and
+nanocore/update.py adds the NANOCORE part (the restart SysEx, the 33c3:1301 and 33c3:6677 ids, spi-nor, a lone file
+goes to os). Precedent: the prior-art sweep found no open host source (AiBurn is a Windows binary), so it follows
+the SDK's device side; its transport is USB mass storage's bulk-only CBW/CSW, packet level like the rest of the
+model. The device takes a command header alone in one transport round and the command's data in the next. A burn of
+the 760 KB os FIT takes 1.6 s of guest time. The SDK's NOR path keeps no CRC: GET_FWC_CRC answers 0 whatever arrived,
+so nothing on either side notices a corrupted transfer.
 
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 
