@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""NanoCore .fmu -> ELF of the FIT segments, for QEMU's loader (python3 -I nanocore/fmu.py in.fmu out.elf).
+"""NanoCore .fmu -> ELF of the FIT segments, for QEMU's loader (python3 -I nanocore/fmu.py in.fmu out.elf), or
+-> the plaintext FIT the os partition holds (out.itb).
 
 LUM0 header, SHA256-counter XOR stream over the payload, plaintext CRC32 trailer; the payload is a U-Boot FIT
 whose images load at their 'load' address. Format and KEY as published by https://github.com/jcuhnoio/re-nanocore in
@@ -56,7 +57,10 @@ def elf(segs, entry):
 
 
 if __name__ == "__main__":
-    segs, entry = fit_segments(payload(open(sys.argv[1], "rb").read()))
+    fit = payload(open(sys.argv[1], "rb").read())
+    if sys.argv[2].endswith(".itb"):
+        open(sys.argv[2], "wb").write(fit); sys.exit()
+    segs, entry = fit_segments(fit)
     for addr, data in segs: print(f"segment {addr:#010x} {len(data)} B")
     print(f"entry {entry:#010x}")
     open(sys.argv[2], "wb").write(elf(segs, entry))

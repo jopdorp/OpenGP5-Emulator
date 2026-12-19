@@ -1,0 +1,15 @@
+# The SDK's d13x_demo88-nor_baremetal_bootloader_defconfig with these on top: only SPI NOR boot and USB upgrade.
+CONFIG_PRJ_DEFCONFIG_FILENAME="d13x_nanocore_baremetal_bootloader_defconfig"
+# CONFIG_AIC_SDMC_DRV is not set
+# CONFIG_AIC_USING_SDMC1 is not set
+# CONFIG_AIC_BOOT_USBH_DRV is not set
+# CONFIG_AIC_BOOTLOADER_UDISK_SUPPORT is not set
+# CONFIG_AIC_BOOTLOADER_FATFS_SUPPORT is not set
+# CONFIG_AICUPG_UDISK_ENABLE is not set
+# CONFIG_AIC_BOOTLOADER_CMD_SPI_NOR is not set
+# CONFIG_AIC_BOOTLOADER_CMD_MTD is not set
+# CONFIG_AIC_BOOTLOADER_CMD_MEM is not set
+# CONFIG_AIC_BOOTLOADER_CMD_PART is not set
+# CONFIG_AIC_SPINOR_DRV_TEST is not set
+# CONFIG_AIC_MTD_BARE_TEST is not set
+# CONFIG_AIC_WIRELESS_LAN is not set

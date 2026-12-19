@@ -1,0 +1,10 @@
+{
+    "spi-nor": {
+        "size": "2m",
+        "partitions": {
+            "spl": { "size": "152k" }, "env": { "size": "8k" }, "os": { "size": "848k" },
+            "presets": { "size": "688k" }, "ui_asset": { "size": "348k" }, "device_info": { "size": "4k" }
+        }
+    },
+    "image": { "info": { "media": { "type": "spi-nor", "device_id": 0 } }, "target": {} }
+}
