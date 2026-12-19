@@ -76,7 +76,7 @@ No run reached the watchdog's 60 s.
 - Bypass/default preset: every output = input x 0.5 (-6.02 dB, the firmware's fixed 0.5 before master), delay
   160 frames including the link's block, residual at the 24-bit floor; overrun counter 0x3008aa00 stays 0.
 - Doc conflicts, observation wins: system.md §5.1 says a 128-frame TX ring; observed TX is 16 frames (above).
-- Effects only process after their ON switch is toggled off and on (click the switch, turn back, turn forward,
-  click): a fresh store enables only the first DSP node although the UI shows every module ON.
+- On a fresh store an effect only processes after its ON switch is toggled off and on (click the switch, turn back,
+  turn forward, click), although the UI shows every module ON. Where the firmware keeps that flag is not known.
 - Watchdog modelled (60 s, fed every 250 ms from 5.77 s); the main screen is up before 6 s.
 - USB audio (UAC1, 2x24-bit at 44.1 kHz) and MIDI are in the descriptors but not runnable: no host side.
