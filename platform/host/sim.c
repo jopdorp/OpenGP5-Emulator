@@ -260,7 +260,7 @@ static const struct pedal_desc desc = {
 #endif
     .sample_rate = GP5_SAMPLE_RATE, .block_frames = BLOCK,
     .n_inputs = 1, .inputs = { "in" }, .n_outputs = 2, .outputs = { "out_l", "out_r" }, .n_lights = 1, .lights = { "LED" },
-    .screen_w = GP5_SCREEN_W, .screen_h = GP5_SCREEN_H, .pixels = PEDAL_BGR565_SWAPPED,
+    .screen_w = GP5_SCREEN_W, .screen_h = GP5_SCREEN_H,
     .n_controls = sizeof controls / sizeof controls[0], .controls = controls,
 };
 static struct pedal { const char *store; uint32_t shown_led; } pedal = { .shown_led = 0xFFFFFFFFu };
@@ -337,8 +337,10 @@ int pedal_command(struct pedal *p, const char *line)
 void pedal_screen(struct pedal *p, uint32_t *pixels, uint32_t *lights)
 {
     (void)p;
-    while (fw_draw(force)) force = 0;
+#ifndef SIM_LIVE
+    while (fw_draw(force)) force = 0;                /* a shot shows the screen once every pending pass is drawn */
     force = 0;
+#endif
     for (unsigned i = 0; i < GP5_SCREEN_W * GP5_SCREEN_H; i++) pixels[i] = screen_pixel(fb[i]);
     lights[0] = light_rgb(led);
 }

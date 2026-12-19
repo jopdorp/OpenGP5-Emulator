@@ -6,7 +6,9 @@
  * process (the GP-5/GP-50 host simulator, a Unicorn CPU) or drive an emulator process (QEMU) through a shim.
  *
  * Audio is int32, full scale = 1 << 31, interleaved by frame: one channel per jack, in the order the
- * description lists them. Every call for one pedal comes from one thread at a time. */
+ * description lists them. Every call for one pedal comes from one thread at a time, and any call may block.
+ * The backend starts every control at its `initial`; the front ends only display it. Control names are lowercase.
+ * After pedal_run returns -1 the only allowed call is pedal_destroy. */
 #ifndef PEDAL_H
 #define PEDAL_H
 
@@ -15,8 +17,6 @@
 #define PEDAL_MAX_JACKS 8                       /* inputs, outputs and lights each */
 #define PEDAL_MAX_BLOCK 1024                    /* frames */
 #define PEDAL_MAX_CONTROLS 32
-
-enum pedal_pixels { PEDAL_RGB565, PEDAL_BGR565_SWAPPED, PEDAL_RGB888, PEDAL_MONO };   /* the panel's own format */
 
 enum pedal_control_kind {
     PEDAL_BUTTON,                               /* footswitches and buttons: value 1 down, 0 up */
@@ -27,7 +27,7 @@ enum pedal_control_kind {
 struct pedal_control {
     const char *name;                           /* script and window name; an encoder and its push share one */
     enum pedal_control_kind kind;
-    int min, max, initial;                      /* knobs only */
+    int min, max, initial;                      /* min, max: knobs only */
 };
 
 struct pedal_desc {
@@ -38,14 +38,14 @@ struct pedal_desc {
     const char *outputs[PEDAL_MAX_JACKS];
     const char *lights[PEDAL_MAX_JACKS];        /* LEDs */
     unsigned screen_w, screen_h;
-    enum pedal_pixels pixels;
     unsigned n_controls;
     const struct pedal_control *controls;
 };
 
 struct pedal_counters {
     uint64_t blocks, late_blocks;               /* late: a block that took more than cycles_budget */
-    uint32_t cycles_last, cycles_budget;        /* CPU cycles (or instructions) per block; budget 0: not counted */
+    uint32_t cycles_max, cycles_budget;         /* CPU cycles (or instructions): the worst block since create, and the
+                                                   most a block may take; budget 0: not counted */
 };
 
 struct pedal;

@@ -155,6 +155,8 @@ static void redraw(SDL_Renderer *r, SDL_Texture *screen, const char *title,
     int n = snprintf(line, sizeof line, "JACK: %s |", client);
     for (unsigned i = 0; i < desc->n_inputs + desc->n_outputs && n < (int)sizeof line; i++)
         n += snprintf(line + n, sizeof line - n, " %s", i < desc->n_inputs ? desc->inputs[i] : desc->outputs[i - desc->n_inputs]);
+    if (n < (int)sizeof line)
+        n += snprintf(line + n, sizeof line - n, " | underruns %u", sim_live_underruns());
     if (counters.cycles_budget && n < (int)sizeof line)
         snprintf(line + n, sizeof line - n, " | late %llu", (unsigned long long)counters.late_blocks);
     text(r, 24, height - 30, 2, muted, line);

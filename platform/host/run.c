@@ -54,7 +54,7 @@ int main(int argc, char **argv)
     long next_ms = -1;
     int failed = 0;
 
-    for (blocks = 0; blocks < total && !failed; blocks++) {
+    for (blocks = 0; blocks < total; blocks++) {
         uint32_t now_ms = (uint32_t)(blocks * n * 1000u / d->sample_rate);
         for (;;) {
             if (next_ms < 0) {
@@ -73,15 +73,17 @@ int main(int argc, char **argv)
         }
         size_t got = fread(in, sizeof *in * ni, n, fin);
         if (got < n) memset(in + got * ni, 0, (n - got) * ni * sizeof *in);
-        failed = pedal_run(p, in, out, n);
+        if ((failed = pedal_run(p, in, out, n))) break;
         fwrite(out, sizeof *out * no, n, fout);
     }
-    shot(p, d, argv[4], "end");
-    struct pedal_counters k;
-    pedal_counters(p, &k);
-    if (k.cycles_budget)
-        fprintf(stderr, "%llu blocks, %llu late (budget %u cycles a block)\n", (unsigned long long)k.blocks,
-                (unsigned long long)k.late_blocks, k.cycles_budget);
+    if (!failed) {
+        struct pedal_counters k;
+        shot(p, d, argv[4], "end");
+        pedal_counters(p, &k);
+        if (k.cycles_budget)
+            fprintf(stderr, "%llu blocks, %llu late, worst %u cycles of %u a block\n", (unsigned long long)k.blocks,
+                    (unsigned long long)k.late_blocks, k.cycles_max, k.cycles_budget);
+    }
     pedal_destroy(p);
     free(in); free(out);
     fclose(fout);

@@ -41,10 +41,10 @@ def read_wav(path):
     return out
 
 
-def tone():
+def tone(rate=RATE):
     out = array.array("i")
-    for i in range(4 * RATE):
-        t = i / RATE
+    for i in range(4 * rate):
+        t = i / rate
         env = math.exp(-1.5 * (t % 2.0))
         v = env * (0.5 * math.sin(2 * math.pi * 110 * t) + 0.25 * math.sin(2 * math.pi * 220 * t))
         out.append(int(v * 0.8 * 2 ** 31))
