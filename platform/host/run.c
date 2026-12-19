@@ -83,6 +83,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "%llu blocks, %llu late (budget %u cycles a block)\n", (unsigned long long)k.blocks,
                 (unsigned long long)k.late_blocks, k.cycles_budget);
     pedal_destroy(p);
+    free(in); free(out);
     fclose(fout);
     return failed ? 3 : 0;
 }
