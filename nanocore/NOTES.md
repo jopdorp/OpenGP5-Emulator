@@ -126,16 +126,22 @@ nanocore/update.py adds the NANOCORE part (the restart SysEx, the 33c3:1301 and 
 goes to os). Precedent: the prior-art sweep found no open host source (AiBurn is a Windows binary), so it follows
 the SDK's device side; its transport is USB mass storage's bulk-only CBW/CSW, packet level like the rest of the
 model. The device takes a command header alone in one transport round and the command's data in the next. A burn of
-the 760 KB os FIT takes 1.6 s of guest time. The SDK's NOR path keeps no CRC: GET_FWC_CRC answers 0 whatever arrived,
-so nothing on either side notices a corrupted transfer.
+the 760 KB os FIT, read-back included, takes about 14 s of guest time with the datasheet's busy times (upgrade mode at
+3.0 s, read back at 17.2 s): the window a power cut can land in. The SDK's NOR path keeps no CRC (GET_FWC_CRC answers
+0 whatever arrived), so the client reads every partition back with READ_FWC_DATA and stops with UpgradeError on a
+difference, checks each response's command byte and checksum, and ends with SET_UPG_END. The first stage's FIT loader
+checks no hashes either: a byte changed inside seg3, so its crc32 and md5 in the FIT no longer match, loaded and
+booted (run 2026-12-19); lib/fitimage/fitimage.c only prints a crc32 under the debug define CRC32_MTD_READ.
 
-Failure cases (one run each, stock written over stock from upgrade mode, power cut = the process killed the moment
-the NOR file shows the block erased): a cut before the first erase or after the last block boots normally; a cut
-that erases the FIT header gives "Not found FIT" and the first stage's UART console, USB silent, so it takes three
-more power-ons to reach upgrade; a hole inside the application (cut mid-write, or a short file) makes it fault into
-watchdog resets every 0.3 s, and the third reset enters upgrade by itself; a bad CRC or a wrong file is written as
-sent. Every case came back over USB with stock written. A cut in the application's first-boot settings format (sector
-0x114000, 1 of 16 pages written) boots normally and leaves the sector as cut.
+Failure cases [stand-in first stage] (2026-12-19, one run each, os-b written over os-a so a cut leaves a real mix, cuts
+landing while the NOR is busy, each cut once with FLASH.rtc kept and once deleted before every power-on): a cut before
+the first erase or after the last block boots. A cut in the erase of the FIT header gives "Not found FIT" and the
+console, USB silent; a cut mid-write or a short file leaves a mix the first stage loads without a hash check, and the
+application dies at 15 ms, before it arms the watchdog. Both come back over USB only through the boot counter: with
+the RTC kept the fourth power-on enters upgrade, with it lost the counter reads 1 at every start and the pedal never
+gets there. A bad CRC faults into watchdog resets and reaches upgrade within one power-on. So recovery holds only for
+our first stage with a kept RTC. A cut in the application's first-boot settings format leaves a half-programmed page
+that the application neither repairs nor minds.
 
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 

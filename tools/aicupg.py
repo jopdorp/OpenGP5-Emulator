@@ -71,7 +71,7 @@ class Aicupg:
         for partition, data in parts:
             self.send("image." + partition, partition, data)
             self.verify(media, partition, data)
-            print(f"{partition}: {len(data)} bytes, crc32 {zlib.crc32(data):08x}, read back", flush=True)
+            print(f"{self.h.frame()} ms: {partition}: {len(data)} bytes, crc32 {zlib.crc32(data):08x}, read back", flush=True)
         self.command(SET_UPG_END, struct.pack("<I32x", 32))
 
 
