@@ -1,4 +1,4 @@
-From 65294c14d3b2b4e15e56453dc93156c9c99a6331 Mon Sep 17 00:00:00 2001
+From b32d577b794533cdd8727b908fc13a0fba98be69 Mon Sep 17 00:00:00 2001
 From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
 Date: Sat, 19 Dec 2026 10:01:04 +0100
 Subject: [PATCH 2/2] Add the NANOCORE machine
@@ -39,7 +39,7 @@ index e9379f1..cc3526b 100644
  riscv_ss.add(when: 'CONFIG_RISCV_XIAOHUI', if_true: files('xiaohui.c'))
 diff --git a/hw/riscv/nanocore.c b/hw/riscv/nanocore.c
 new file mode 100644
-index 0000000..40855b8
+index 0000000..0807def
 --- /dev/null
 +++ b/hw/riscv/nanocore.c
 @@ -0,0 +1,1310 @@
@@ -909,7 +909,7 @@ index 0000000..40855b8
 +        s->poll_v = v;
 +        return;
 +    }
-+    if (s->poll_reads > 1 && now - s->poll_since > SCALE_MS) {
++    if (s->poll_reads > 2 && now - s->poll_since > SCALE_MS) {
 +        TRACE("poll %08x pc %08x: %u reads over %.3f ms, last %08x\n", (unsigned)s->poll_addr, s->poll_pc,
 +              s->poll_reads, (now - s->poll_since) / 1e6, s->poll_v);
 +    }

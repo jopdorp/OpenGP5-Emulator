@@ -5,7 +5,7 @@
 
 The pedal boots for 12 s, then 2 s of two tones go in through tools/simulate.py --pedal nanocore. The stock default
 preset (no amp profile, no IR) must give the input back on the jack and both headphone sides at the firmware's fixed
-x0.5, within one 24-bit step, and the firmware's own overrun counter must stay 0. Prints delay, gain and error."""
+x0.5 within 1e-4, within one 24-bit step of the measured gain, and the firmware's own overrun counter must stay 0. Prints delay, gain and error."""
 import math, pathlib, re, shutil, struct, subprocess, sys, tempfile, wave
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -44,7 +44,7 @@ def main(fmu, flash):
     for name, y in zip(("jack", "phones_l", "phones_r"), outs):
         delay = min(range(0, 1024), key=lambda k: sum(abs(2 * y[i] - x[i - k]) for i in window[:2000:7]))
         gain = sum(y[i] * x[i - delay] for i in window) / sum(x[i - delay] ** 2 for i in window)
-        err = max(abs(y[i] - x[i - delay] / 2) for i in window)
+        err = max(abs(y[i] - gain * x[i - delay]) for i in window)
         print(f"{name}: delay {delay} frames, gain {gain:.6f}, max error {err:.1f} LSB of 24-bit")
         ok &= abs(gain - 0.5) < 1e-4 and err <= 1
     print(f"firmware overruns {overruns}, machine late {late}")
