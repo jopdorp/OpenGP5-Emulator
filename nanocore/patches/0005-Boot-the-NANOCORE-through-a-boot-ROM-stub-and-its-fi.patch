@@ -1,0 +1,185 @@
+From 817680d132296d53f1545b212b19b1351008cb92 Mon Sep 17 00:00:00 2001
+From: Jegor van Opdorp <jegorvanopdorp@gmail.com>
+Date: Sat, 19 Dec 2026 13:02:07 +0100
+Subject: [PATCH] Boot the NANOCORE through a boot ROM stub and its first stage
+
+---
+ hw/riscv/nanocore.c | 96 +++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/hw/riscv/nanocore.c b/hw/riscv/nanocore.c
+index 5439368..183080e 100644
+--- a/hw/riscv/nanocore.c
++++ b/hw/riscv/nanocore.c
+@@ -24,6 +24,7 @@
+ #include "qemu/bswap.h"
+ #include "pedal-link.h"
+ #include "qemu/sockets.h"
++#include "crypto/hash.h"
+ #include <sys/ioctl.h>
+ #include <math.h>
+ 
+@@ -50,6 +51,8 @@
+ #define SCREEN_H 240
+ #define I2S0    0x18600000
+ #define WDT     0x19000000
++#define WRI     0x1900f000
++#define RTC     0x19030000
+ #define SID     0x19010000
+ #define ADCIM   0x19250000
+ #define GPAI    0x19251000
+@@ -119,6 +122,8 @@ typedef struct NanoState {
+     QEMUTimer *usb_timer;
+     QEMUTimer *wdt;
+     bool wdt_key;                       /* the first half of the clear sequence came */
++    bool wdt_fired;                     /* the reset under way is the watchdog's */
++    int rtc_fd;                         /* the RTC block, kept by the battery: FLASH.rtc */
+     hwaddr poll_addr;                   /* trace: the register the firmware keeps reading */
+     uint32_t poll_pc, poll_v, poll_reads;
+     int64_t poll_since;
+@@ -1023,6 +1028,7 @@ static void wdt_arm(NanoState *s)
+ static void wdt_expired(void *opaque)
+ {
+     TRACE((NanoState *)opaque, "watchdog reset\n");
++    ((NanoState *)opaque)->wdt_fired = true;
+     error_report("nanocore: watchdog reset at %.3f s", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+     qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_RESET);
+ }
+@@ -1274,6 +1280,13 @@ static bool dev_write(NanoState *s, hwaddr addr, uint32_t v)
+         usb_write(s, off, v);
+     } else if (addr == ADCIM + 0x04 && !absent(s, "adcim")) {   /* CALCSR: calibration ends at once, offset ideal */
+         *reg(s, addr) = (v & 0xf000fffe) | 0x832 << 16;
++    } else if (blk == RTC) {
++        *reg(s, addr) = v;
++        if (s->rtc_fd >= 0 && pwrite(s->rtc_fd, reg(s, addr), 4, off) != 4) {
++            error_report("nanocore: cannot write the RTC file");
++        }
++    } else if (addr == WRI) {                /* reset flags: write 1 to clear */
++        *reg(s, addr) &= ~v;
+     } else if (addr == WDT || addr == WDT + 0x48) {
+         *reg(s, addr) = v;
+         wdt_arm(s);
+@@ -1371,11 +1384,67 @@ static MemoryRegion *tcm(MemoryRegion *sram, hwaddr offset)
+     return mr;
+ }
+ 
++/* The boot ROM, stubbed (d13x-doc ic/brom: boot_flow, spi_nor_boot, boot_image_format): the first "AIC " image of
++ * the two 128 KiB NOR boot slots whose 32-bit sum is 0xffffffff and whose MD5 matches is copied whole to its load
++ * address and entered with a0 = boot device SPI NOR on SPI0 and cold/warm (boot_param.h), a1 = its private data. The
++ * private data goes to the first 16 KiB of SRAM, which the manual reserves for the ROM: in the image it sits where the
++ * SDK loader's BSS starts, so the ROM cannot leave it there. The PBP is not run: it trains the PSRAM, which this
++ * machine maps as plain RAM. */
++static bool brom_nor_boot(NanoState *s, bool warm)
++{
++    for (uint32_t slot = 0; slot < 256 * KiB; slot += 128 * KiB) {
++        const uint8_t *h = s->nor.mem + slot;
++        uint32_t len = ldl_le_p(h + 12), sig = ldl_le_p(h + 40), sum = 0;
++        g_autofree uint8_t *md5 = NULL;
++        size_t n;
++
++        if (memcmp(h, "AIC ", 4) || len < 256 || len > 128 * KiB || len & 3 || sig + 16 > len) {
++            continue;
++        }
++        for (uint32_t i = 0; i < len; i += 4) {
++            sum += ldl_le_p(h + i);
++        }
++        if (sum != 0xffffffff || qcrypto_hash_bytes(QCRYPTO_HASH_ALG_MD5, (const char *)h + 8, sig - 8, &md5, &n, NULL) ||
++            memcmp(md5, h + sig, 16)) {
++            continue;
++        }
++        cpu_physical_memory_write(ldl_le_p(h + 24), h, len);
++        cpu_physical_memory_write(0x30040000, h + ldl_le_p(h + 64), MIN(ldl_le_p(h + 68), 16 * KiB));
++        s->cpu->env.pc = ldl_le_p(h + 28);
++        s->cpu->env.gpr[10] = 4 | 4 << 4 | warm << 8;
++        s->cpu->env.gpr[11] = 0x30040000;
++        TRACE(s, "boot ROM: first stage from NOR %#x, %u bytes, entry %08x\n", slot, len, s->cpu->env.pc);
++        return true;
++    }
++    return false;
++}
++
++/* Power-on and every reset (watchdog, software) start here. A reset keeps RAM, the NOR and the RTC; the WRI flags
++ * say which reset it was; the other blocks' registers go back to zero. */
+ static void nanocore_reset(void *opaque)
+ {
+     NanoState *s = opaque;
+-    s->cpu->env.pc = s->entry;
+-    s->cpu->env.gpr[10] = 4 | (4 << 4);    /* boot params a0 from the SPL: BD_SPINOR on BC_SPI0, cold boot */
++    bool warm = s->wdt_fired;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(s->page); i++) {
++        hwaddr blk = IO_BASE + ((hwaddr)i << 12);
++        if (s->page[i] && blk != RTC && blk != WRI) {
++            memset(s->page[i], 0, 4 * KiB);
++        }
++    }
++    *reg(s, WRI) |= warm << 10;            /* WDT reset; zero reads as power-on (hal_wri.c) */
++    s->wdt_fired = s->wdt_key = false;
++    timer_del(s->wdt);
++    s->nor.cs = s->nor.wel = false;
++    s->qspi_tx = s->qspi_rx = s->qspi_dummy = 0;
++    memset(s->dma_off, 0, sizeof(s->dma_off));
++    if (s->entry) {
++        s->cpu->env.pc = s->entry;
++        s->cpu->env.gpr[10] = 4 | (4 << 4);    /* boot params a0 from the SPL: BD_SPINOR on BC_SPI0, cold boot */
++    } else if ((*reg(s, RTC + 0x100) >> 4 & 0xf) == 4 || !brom_nor_boot(s, warm)) {
++        error_report("nanocore: boot ROM upgrade mode (not modelled), the CPU waits");
++        s->cpu->env.pc = 0x30000000;
++    }
+ }
+ 
+ static void nanocore_init(MachineState *m)
+@@ -1394,6 +1463,11 @@ static void nanocore_init(MachineState *m)
+     s->cpu->env.dtcm = tcm(sram, 128 * KiB);
+     ram("psram", 0x40000000, 8 * MiB);
+     ram("sysmap", 0x2ffff000, 4 * KiB);
++    MemoryRegion *brom = g_new(MemoryRegion, 1);     /* zeros, so the SDK's ROM version byte at +0x66 matches no ROM */
++    memory_region_init_rom(brom, NULL, "brom", 32 * KiB, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), 0x30000000, brom);
++    stl_le_p(memory_region_get_ram_ptr(brom), 0x10500073);     /* wfi */
++    stl_le_p((uint8_t *)memory_region_get_ram_ptr(brom) + 4, 0xffdff06f);  /* j . - 4 */
+ 
+     clic = xt_clic_create(0x20800000, true, 1, 128, 3);
+     for (int i = 0; i < 128; i++) {
+@@ -1406,10 +1480,6 @@ static void nanocore_init(MachineState *m)
+     memory_region_init_io(&s->io, NULL, &io_ops, s, "d13x-io", IO_SIZE);
+     memory_region_add_subregion(get_system_memory(), IO_BASE, &s->io);
+ 
+-    if (load_elf(m->kernel_filename, NULL, NULL, NULL, &s->entry, NULL, NULL, NULL, 0, EM_RISCV, 1, 0) < 0) {
+-        error_report("nanocore: cannot load %s", m->kernel_filename);
+-        exit(1);
+-    }
+     memset(s->gpio_in, 0xff, sizeof(s->gpio_in));
+     s->power_on = timer_new_ns(QEMU_CLOCK_VIRTUAL, power_on_released, s);
+     timer_mod(s->power_on, 2 * NANOSECONDS_PER_SECOND);     /* the manual: long press to power on */
+@@ -1423,7 +1493,7 @@ static void nanocore_init(MachineState *m)
+     pedal_link_screen(s->link, s->screen, sizeof(s->screen));
+     timer_mod(s->gpai, 0);
+     timer_mod(s->audio, 0);
+-    s->nor.fd = -1;
++    s->nor.fd = s->rtc_fd = -1;
+     s->nor.absent = absent(s, "flash");
+     memset(s->nor.mem, 0xff, FLASH_SIZE);
+     if (s->flash_path) {
+@@ -1436,6 +1506,18 @@ static void nanocore_init(MachineState *m)
+         if (n < FLASH_SIZE) {
+             nor_persist(&s->nor, 0, FLASH_SIZE);    /* a new or short file: the rest is erased, 0xff */
+         }
++        g_autofree char *rtc = g_strdup_printf("%s.rtc", s->flash_path);
++        s->rtc_fd = open(rtc, O_RDWR | O_CREAT, 0644);
++        if (s->rtc_fd < 0 || pread(s->rtc_fd, reg(s, RTC), 4 * KiB, 0) < 0) {
++            error_report("nanocore: cannot open the RTC file %s", rtc);
++            exit(1);
++        }
++    }
++    /* with a first stage in NOR the boot ROM starts it; without, the application starts where the SPL would leave it */
++    if (memcmp(s->nor.mem, "AIC ", 4) &&
++        load_elf(m->kernel_filename, NULL, NULL, NULL, &s->entry, NULL, NULL, NULL, 0, EM_RISCV, 1, 0) < 0) {
++        error_report("nanocore: cannot load %s", m->kernel_filename);
++        exit(1);
+     }
+     if (s->usb_path) {
+         unlink(s->usb_path);
+-- 
+2.53.0
+

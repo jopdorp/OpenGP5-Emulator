@@ -46,6 +46,44 @@ and CC82 change nothing on a fresh store (it holds only preset 01). The SysEx F0
 application read the SPL partition (0x000000-0x025fff), write 0x50 to the RTC register 0x19030100 and reset itself
 through the watchdog 14 ms later: the update entry is a reboot with a reason, not a jump.
 
+## Boot ROM and first stage
+
+    python3 -I nanocore/fmu.py nanocore-1.2.fmu os.itb      # the plaintext FIT the os partition holds
+    python3 -I nanocore/flash.py default.uia1 flash.bin ~/.cache/nanocore-qemu/sdk/out/{bootloader.bin,d13x.pbp} os.itb
+
+With a boot image at NOR 0 the machine boots ROM stub -> first stage -> application from the flash (the .fmu given
+to simulate.py is then not used); without one it starts the .fmu's application directly as before. The RTC block is
+kept in FLASH.rtc, as the pedal's battery keeps the RTC domain (INFERRED: the public "power-cycle three times"
+recovery needs a counter that survives a power cycle).
+
+First stage: the SDK's tinySPL built from source (build.sh, luban-lite 77fbe30 on GitHub, the SDK's own Xuantie
+toolchain from its git LFS), not the prebuilt `target/d13x/demo88-nor/pack/bootloader.bin`. Why: the prebuilt one is
+128.5 KiB, so with the PBP it overflows the ROM's 128 KiB NOR boot slot (d13x-doc ic/brom/spi_nor_boot), its compiled
+partition table is the demo's 16 MiB one with os at 0x40000, and this SDK version's `nor_boot` passes the
+application no a1 while stock 1.2 reads its boot resource from a1 (it faults on the stale register). The build keeps
+the SDK sources and adds three things of ours: `spl/image_cfg.json` (the pedal's six partitions, the SDK's own
+gen_partition_table.py turns it into the compiled table), `spl/defconfig` (SD card, USB host, FAT and the shell
+commands off: 82 KiB), and `spl/boot.c` as the NOR boot command (see its header: reboot reason 5 and the boot counter,
+a1). The image is 108 KiB with the PBP.
+
+Boot ROM stub (nanocore_reset, brom_nor_boot), following the chip manual's boot chapter (d13x-doc ic/brom:
+boot_flow, spi_nor_boot, boot_image_format): slot 0 then slot 1 (128 KiB each); an image counts when it starts "AIC ",
+its 32-bit sum is 0xffffffff and the MD5 over HEAD2+DATA1+DATA2 matches the SIGN area; it is copied whole to its load
+address and entered at its entry point with a0 = BD_SPINOR | BC_SPI0 << 4 | warm << 8 (SDK boot_param.h). Deviations,
+each a choice: the PBP is not run (it trains PSRAM, which the machine maps as RAM); the private data goes to the first
+16 KiB of SRAM, which the manual reserves for the ROM (in the image it lies where the SDK loader's BSS begins), and a1
+points there; no valid image, or reboot reason 4 (UPGRADE, what the SDK's `aicupg brom` sets before a watchdog reset,
+cmd/aicupg.c), is the ROM's own USB/UART upgrade mode, which is not modelled: the CPU waits in a two-instruction ROM at
+0x30000000. That ROM is zeros otherwise, so the SDK's version byte at 0x30000066 (boot_rom.c) matches no ROM and
+`jump_to_rom_upgmode_entry` returns; stock 1.2 never reads it.
+
+Registers the first stage needed: none beyond the application's. It writes the CMU (0x18020000-0x18020904), SYSCFG
+0x18000020/28 and reads SID 0x1901001c, but waits fixed delays instead of polling (PLL lock is a 200 us delay in
+hal/cmu/aic_hal_pll_clk.c); its QSPI driver reads NOR through the same CPU FIFO and DMA paths stock 1.2 uses. Cold
+boot (trace): ROM 0 ms, banner, SFUD JEDEC and SFDP probes, FIT config read at 3.6 ms, the four segments by DMA,
+application entry at 4.25 ms, boot counter 1 written at 3.5 ms and cleared by the application at 5777 ms. The
+passthrough check passes booted this way (delay 160, gain 0.499999, error 1 LSB).
+
 ## Bring-up order the machine has to satisfy (stock 1.2, guest time)
 
 1. 3 ms: ADC calibration (ADCIM CALCSR busy must clear; no timeout, the watchdog is not armed yet), then the SID/eFuse
