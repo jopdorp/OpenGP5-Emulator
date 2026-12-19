@@ -198,11 +198,13 @@ class NanoCore(QemuPedal):
     def args(self, a):
         """NANOCORE_TRACE=FILE: the machine logs its bring-up there with guest time (every register write, the panel's
         commands, the codec's registers, NOR commands, DMA tasks, register polls over 1 ms); NANOCORE_ABSENT=codec,...:
-        those parts never answer (codec flash spienc dma i2s lcd vblank gpai usb sid adcim ble)"""
-        trace, missing = os.environ.get("NANOCORE_TRACE"), os.environ.get("NANOCORE_ABSENT")
+        those parts never answer (codec flash spienc dma i2s lcd vblank gpai usb sid adcim ble); NANOCORE_USB=SOCKET:
+        the USB port, for tools/usbhost.py"""
+        trace, missing, usb = (os.environ.get("NANOCORE_" + k) for k in ("TRACE", "ABSENT", "USB"))
         return ["-machine", f"flash={pathlib.Path(a.store or self.flash).resolve()}"] + \
             (["-machine", "trace=on", "-d", "unimp", "-D", str(pathlib.Path(trace).resolve())] if trace else []) + \
-            (["-machine", f"absent={missing}"] if missing else [])
+            (["-machine", f"absent={missing}"] if missing else []) + \
+            (["-machine", f"usb-socket={pathlib.Path(usb).resolve()}"] if usb else [])
 
 
 PEDALS = {"gp5": OpenGP5("gp5"), "gp50": OpenGP5("gp50"), "blackbox": QemuPedal("blackbox"), "nanocore": NanoCore("nanocore")}
