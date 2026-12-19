@@ -46,10 +46,11 @@
   1..32 as it is); `pop.srmask` (`E950`) decodes.
 - The firmware sign-extends the 24-bit RX word itself (`sextra` at `0x01C06F70` and `0x02028738`, read from the code,
   not recorded), so the codec model leaves the top byte zero.
-- Against the chip records in pi32v2-isa `hw/` (14,209 cases, 1,377 block/setup records not replayable): 6,259 agree;
-  7,930 are encodings the decoder rejects (574 forms, DSP lanes and `copex` most), 16 are unmodelled special registers
-  in `push.srmask`/`pop.rets_*`, 4 are `mov.r_sr` reading `reti`; no wrong result or flag in an implemented form. Of
-  the rejected ones a compiler with the FPU emits `ftof.floor/ceil.rr`, `ror.rrr/pr`, `msub.s/u.prr`, `ld.d.pin.l`, `ld.w.pi.l`.
+- Against the chip records in pi32v2-isa `hw/` (14,209 cases, 1,377 block/setup records not replayable): 6,491 agree;
+  7,698 are encodings the decoder rejects (DSP lanes and `copex` most), 16 are unmodelled special registers
+  in `push.srmask`/`pop.rets_*`, 4 are `mov.r_sr` reading `reti`; no wrong result or flag in an implemented form. No
+  rejected form is one the ISA's compiler notes say the compiler emits, and every instruction of our C player built
+  with the vendor clang (`-target pi32v2 -mcpu=r3`) decodes.
 - Not backed by any chip recording: `ldm`/`stm` register order, and a pair whose load post-increments a base register
   the first slot also writes.
 - AMP and CAB on stock V23 are model data in the USR flash bank (flash 0xBF000..0xFF000, magic
