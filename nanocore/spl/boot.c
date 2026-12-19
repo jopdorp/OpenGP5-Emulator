@@ -10,7 +10,10 @@
  *   copies it at once and reads its partition table from it. The ROM's copy lies where the application loads, so it
  *   moves to the heap first. The SDK's nor_boot of this version passes no a1.
  *
- * SPDX-License-Identifier: MIT
+ * boot_os follows the SDK's cmd/nor_boot.c, so this file keeps its licence: Copyright (c) 2023, Artinchip Technology
+ * Co., Ltd.
+ *
+ * SPDX-License-Identifier: Apache-2.0
  */
 #include <stdio.h>
 #include <stdlib.h>

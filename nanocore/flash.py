@@ -10,10 +10,13 @@ FIT, so the machine boots ROM -> first stage -> application; everything else sta
 The boot image follows d13x-doc ic/brom/boot_image_format: a 256-byte header, the loader, private data (here only the
 partition table the SDK loader reads from it), the PBP, a 256-byte MD5 area, and a 32-bit sum over the whole image of
 0xffffffff. It loads whole at 0x30100000 and runs at +0x100, as the SDK's image_cfg.json for D13x packs it."""
-import hashlib, struct, sys
+import hashlib, itertools, json, pathlib, struct, sys
 
-SPL, OS, UI_ASSET, END = 0, 0x28000, 0x1a8000, 0x200000
-PARTS = b"spi0.0:152k(spl),8k(env),848k(os),688k(presets),348k(ui_asset),4k(device_info)\0"
+SIZES = {n: int(p["size"][:-1]) * 1024 for n, p in
+         json.loads((pathlib.Path(__file__).parent / "spl/image_cfg.json").read_text())["spi-nor"]["partitions"].items()}
+OFFSET = dict(zip(SIZES, itertools.accumulate(SIZES.values(), initial=0)))
+SPL, OS, UI_ASSET, END = OFFSET["spl"], OFFSET["os"], OFFSET["ui_asset"], sum(SIZES.values())
+PARTS = ("spi0.0:" + ",".join(f"{size // 1024}k({n})" for n, size in SIZES.items()) + "\0").encode()
 LOAD = 0x30100000
 
 
@@ -39,13 +42,13 @@ def boot_image(loader, pbp):
 def main(theme, out, loader=None, pbp=None, fit=None):
     flash = bytearray(b"\xff" * END)
     theme = open(theme, "rb").read()
-    assert theme[:4] == b"1AIU" and len(theme) <= 0x1ff000 - UI_ASSET, "not a UIA1 theme that fits ui_asset"
+    assert theme[:4] == b"1AIU" and len(theme) <= SIZES["ui_asset"], "not a UIA1 theme that fits ui_asset"
     flash[UI_ASSET:UI_ASSET + len(theme)] = theme
     if loader:
         img = boot_image(open(loader, "rb").read(), open(pbp, "rb").read())
         assert len(img) <= 128 * 1024, "the boot ROM reads a first stage of at most 128 KiB"
         fit = open(fit, "rb").read()
-        assert fit[:4] == b"\xd0\x0d\xfe\xed" and len(fit) <= 0xd4000, "not a FIT that fits os"
+        assert fit[:4] == b"\xd0\x0d\xfe\xed" and len(fit) <= SIZES["os"], "not a FIT that fits os"
         flash[SPL:SPL + len(img)] = img
         flash[OS:OS + len(fit)] = fit
     open(out, "wb").write(flash)

@@ -7,10 +7,12 @@ PIN=0258f62b
 DIR=${NANOCORE_QEMU:-$HOME/.cache/nanocore-qemu}
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$DIR"
-if [ ! -d "$DIR/xuantie-qemu" ]; then
-    git clone -q "$FORK" "$DIR/xuantie-qemu"
-    git -C "$DIR/xuantie-qemu" checkout -q -b nanocore "$PIN"
+STAMP=$(cat "$HERE"/patches/*.patch | sha256sum | cut -c1-16)
+[ -d "$DIR/xuantie-qemu" ] || git clone -q "$FORK" "$DIR/xuantie-qemu"
+if [ "$(cat "$DIR/patches.stamp" 2>/dev/null)" != "$STAMP" ]; then
+    git -C "$DIR/xuantie-qemu" checkout -q -B nanocore "$PIN"
     git -C "$DIR/xuantie-qemu" am -q "$HERE"/patches/*.patch
+    echo "$STAMP" > "$DIR/patches.stamp"
 fi
 mkdir -p "$DIR/build"
 cd "$DIR/build"
